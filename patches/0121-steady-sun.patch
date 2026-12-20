@@ -1,0 +1,392 @@
+diff --git a/libs/video/rsx_live_draw_rt.h b/libs/video/rsx_live_draw_rt.h
+--- a/libs/video/rsx_live_draw_rt.h
++++ b/libs/video/rsx_live_draw_rt.h
+@@ -94,11 +94,29 @@
+ #define LD_RT_BALLS 4096u
+ #define LD_RT_CAMERAS 32u
+ #define LD_RT_AMBIENTS 8u
++#define LD_RT_SUNS 8u
+ #define LD_RT_HASH_SLOTS 4096u
+ /* So many scenes something has to be drawn again in the same place to be kept. */
+ #define LD_RT_STILL 10u
++/* So much doubt changes the light of a place: 30 scenes in a row with much more
++ * of another one than there lately was of this one, or 60 with nothing of it.
++ * Three times as many do where it is there, but always with much less. */
++#define LD_RT_DOUBTS 60u
++/* ... but none is needed in the first scenes of another place or after a cut of the camera. */
++#define LD_RT_FIRST_LOOKS 10u
+ /* The curve the game shades with ends here and not at 0. */
+ #define LD_RT_DARKEST 0.19f
++
++/* What has been chosen by votes that change from scene to scene (ld_rt_choose). */
++typedef struct {
++    int valid;                        /* something has been */
++    u32 open;                         /* so many scenes with votes may still change it at once */
++    int arriving;                     /* ... by any more of another one: the first ones can be incomplete */
++    float share;                      /* the votes it had in the last scenes */
++    u32 doubts;                       /* what the last scenes in a row had against it */
++    u32 outvoted;                     /* so many scenes in a row had much more of another one than of it */
++    u32 changes;                      /* for the [rt] log lines */
++} ld_rt_choice;
+ 
+ typedef struct {
+     int wanted;                       /* 1: pipelines and targets are made for it */
+@@ -135,21 +153,30 @@
+     int lastEyeValid;
+     u32 lastStep;                     /* g_ld_frames of the scene before */
+     u32 quiet;                        /* so many frames without any of this: several pictures in one */
+-    /* The ambient colours the world is drawn with, and by how many draws. */
++    /* The ambient colours the world is drawn with, and by how many draws (ld_rt_weight). */
+     float ambients[LD_RT_AMBIENTS][3];
+     float ambientSuns[LD_RT_AMBIENTS][2][3];      /* the lights from far away that came with them, the sun's last */
+     u32 ambientVotes[LD_RT_AMBIENTS];
+     u32 ambientCount;
++    ld_rt_choice ambientChoice;
++    float ambient[3];                 /* the one that counts, and the lights that came with it */
++    float ambientLights[2][3];
+     u32 worldTriangles;
+     u32 mappedTriangles;
+     u32 solidTriangles;               /* of anything but people */
+     int room;                         /* a room whose light is painted on: it is left as it is */
+     int roomOpen;                     /* not known yet: the first scene with something to go by decides */
+     u32 roomDoubts;                   /* scenes in a row that look otherwise */
+-    float sun[3];                     /* where most of the world's main light comes from */
+-    u32 sunVotes;
++    /* Where the main light on this scene's things comes from, and how many
++     * triangles each of them shines on (ld_rt_weight). */
++    float suns[LD_RT_SUNS][3];
++    u32 sunVotes[LD_RT_SUNS];
++    u32 sunCount;
++    int sunlit;                       /* there is something in this scene that a sun shines on */
++    ld_rt_choice sunChoice;
++    float sun[3];                     /* the one that casts the shadows */
+     int shadows;                      /* the scene has the sun's shadows, people's too */
+-    float ambientNow[3];              /* ... over the last frames */
++    float ambientNow[3];              /* `ambient` over the last frames, and the lights */
+     float sunsNow[2][3];
+     int ambientValid;
+     /* Everything solid. */
+@@ -1382,7 +1409,8 @@
+             g.list->lpVtbl->ClearRenderTargetView(g.list, rtv_handle(RTV_RT_SCENE + rt->images_at * 3u + index), nothing, 0,
+                                                   NULL);
+         }
+-        rt->sunVotes = 0;
++        rt->sunCount = 0;
++        rt->sunlit = 0;
+     }
+     rt->surface = target + 1u;
+     return 0;
+@@ -1666,12 +1694,22 @@
+     return 0;
+ }
+ 
++/* How much a draw has to say about the light of a place. Plants -- cut out of
++ * flat shapes, or lit the same whichever way they face -- often have a light of
++ * their own, which comes from somewhere else than the one on the ground they
++ * stand on; they decide only where there is hardly anything else. The same goes
++ * for what has fewer triangles than a box: one card in a hall of cut-out walls. */
++static u32 ld_rt_weight(const psocache_t* entry, u32 triangles)
++{
++    return entry->rt_flat || entry->rt_holes || triangles < 12u ? 1u : 16u;
++}
++
+ /* What a draw of the world is lit with although no light shines on it: the
+  * ambient colour, and a fifth of each light from far away, because the curve
+  * the game shades with ends there and not at nothing. Counted for what such a
+  * light does shine on (the sky has none), and not for plants that are given
+  * less than no ambient light, a trick to colour them. */
+-static void ld_rt_vote_ambient(const psocache_t* entry)
++static void ld_rt_vote_ambient(const psocache_t* entry, u32 triangles)
+ {
+     ld_rt_state* rt = &g_ld_rt;
+     float colour[3];
+@@ -1715,7 +1753,63 @@
+         rt->ambientVotes[index] = 0;
+         rt->ambientCount++;
+     }
+-    rt->ambientVotes[index]++;
++    /* One for each draw and not for each triangle: the one large ground of a
++     * place can have another ambient colour than everything on it. */
++    rt->ambientVotes[index] += ld_rt_weight(entry, triangles);
++}
++
++static int ld_rt_same_sun(const float one[3], const float other[3])
++{
++    return one[0] * other[0] + one[1] * other[1] + one[2] * other[2] > 0.999f;
++}
++
++/* Where the main light on a draw of the world comes from. Here a hill says more
++ * than a stone: shadows are seen on what is large. */
++static void ld_rt_vote_sun(const psocache_t* entry, u32 triangles)
++{
++    ld_rt_state* rt = &g_ld_rt;
++    const s16 colour = entry->rt_suns[1] >= 0 ? entry->rt_suns[1] : entry->rt_suns[0];
++    if (!triangles || colour < 0 || (u32)colour >= g.fp_constants.count)
++    {
++        return;
++    }
++    float light[3];
++    memcpy(light, g.fp_constants.values[colour], sizeof(light));
++    if (!(light[0] > 0.0f || light[1] > 0.0f || light[2] > 0.0f))
++    {
++        return;
++    }
++    if (entry->rt_flat)
++    {
++        rt->sunlit = 1;               /* but its program does not read where from: that is the place of the draw before */
++        return;
++    }
++    /* Every other lit vertex program takes it from there; 0 in the fourth place: from far away. */
++    float from[4];
++    memcpy(from, g.rsx.constants[12], sizeof(from));
++    const float distant = sqrtf(from[0] * from[0] + from[1] * from[1] + from[2] * from[2]);
++    if (from[3] != 0.0f || !(distant > 1.0e-3f) || !(distant < 1.0e6f))
++    {
++        return;
++    }
++    rt->sunlit = 1;
++    const float towards[3] = {from[0] / distant, from[1] / distant, from[2] / distant};
++    u32 index = 0;
++    while (index < rt->sunCount && !ld_rt_same_sun(rt->suns[index], towards))
++    {
++        index++;
++    }
++    if (index == LD_RT_SUNS)
++    {
++        return;
++    }
++    if (index == rt->sunCount)
++    {
++        memcpy(rt->suns[index], towards, sizeof(towards));
++        rt->sunVotes[index] = 0;
++        rt->sunCount++;
++    }
++    rt->sunVotes[index] += ld_rt_weight(entry, triangles) * triangles;
+ }
+ 
+ /* A number for the vertices of a draw, from its entry in the geometry cache; 0:
+@@ -1752,29 +1846,9 @@
+     const u32 triangles = count / 3u;
+     if (entry->rt_kind == RSX_RTGI_WORLD && entry->rt_ambient >= 0 && (u32)entry->rt_ambient < g.fp_constants.count)
+     {
+-        ld_rt_vote_ambient(entry);
++        ld_rt_vote_ambient(entry, triangles);
++        ld_rt_vote_sun(entry, triangles);
+         rt->worldTriangles += triangles;
+-        /* Every lit vertex program takes it from there; 0 in the fourth place: from far away. */
+-        float from[4];
+-        memcpy(from, g.rsx.constants[12], sizeof(from));
+-        const float distant = sqrtf(from[0] * from[0] + from[1] * from[1] + from[2] * from[2]);
+-        if (entry->rt_suns[0] >= 0 && from[3] == 0.0f && distant > 1.0e-3f && distant < 1.0e6f)
+-        {
+-            const float towards[3] = {from[0] / distant, from[1] / distant, from[2] / distant};
+-            if (rt->sunVotes && towards[0] * rt->sun[0] + towards[1] * rt->sun[1] + towards[2] * rt->sun[2] > 0.999f)
+-            {
+-                rt->sunVotes++;
+-            }
+-            else if (rt->sunVotes)
+-            {
+-                rt->sunVotes--;
+-            }
+-            else
+-            {
+-                memcpy(rt->sun, towards, sizeof(rt->sun));
+-                rt->sunVotes = 1u;
+-            }
+-        }
+     }
+     rt->mappedTriangles += entry->rt_kind == RSX_RTGI_LIGHT_MAPPED ? triangles : 0u;
+     rt->solidTriangles += entry->rt_kind == RSX_RTGI_PERSON ? 0u : triangles;
+@@ -2038,6 +2112,112 @@
+     }
+ }
+ 
++/* Which of this scene's `count` candidates it is, by their votes; `count`: none
++ * of them, it is what it was. What is in the picture changes with every turn of
++ * the camera, and many places are lit with more than one light; so it stays the
++ * same until the others have had much more for a while (LD_RT_DOUBTS). A scene
++ * without votes changes nothing. `same`: which one it was before, or `count`. */
++static u32 ld_rt_choose(ld_rt_choice* choice, const u32* votes, u32 count, u32 same)
++{
++    if (!count)
++    {
++        return count;
++    }
++    same = choice->valid ? same : count;
++    u32 most = 0;
++    for (u32 index = 1; index < count; index++)
++    {
++        most = votes[index] > votes[most] ? index : most;
++    }
++    const float has = same < count ? (float)votes[same] : 0.0f;
++    const float other = most != same ? (float)votes[most] : 0.0f;
++    choice->share *= choice->open ? 1.0f : 0.998f;         /* half of it after 6 seconds */
++    choice->share = has > choice->share ? has : choice->share;
++    const u32 doubt = other > 1.5f * choice->share ? 2u : has <= 0.0f && other > 0.1f * choice->share ? 1u : 0u;
++    choice->doubts = doubt ? choice->doubts + doubt : 0u;
++    choice->outvoted = other > 1.5f * has ? choice->outvoted + 1u : 0u;
++    const int now = choice->open && (doubt == 2u || (choice->arriving && other > choice->share));
++    /* A frame that lacks draws, as their shaders are still being made, is not shown. */
++    const int shown = InterlockedCompareExchange(&g_ld_pso_draws_skipped, 0, 0) == g_ld_skipped_at_present;
++    choice->open -= choice->open && shown ? 1u : 0u;
++    choice->arriving = choice->arriving && choice->open;
++    if (choice->valid && !now && choice->doubts < LD_RT_DOUBTS && choice->outvoted < 3u * LD_RT_DOUBTS)
++    {
++        return same;
++    }
++    choice->changes += choice->valid && most != same;
++    choice->valid = 1;
++    choice->share = (float)votes[most];
++    choice->doubts = 0;
++    choice->outvoted = 0;
++    return most;
++}
++
++/* What was in the last scenes says nothing about the picture from here on: the
++ * camera is somewhere else, and nobody sees the light change. */
++static void ld_rt_choose_anew(ld_rt_choice* choice)
++{
++    choice->open = LD_RT_FIRST_LOOKS;
++    choice->share = 0.0f;
++    if (g_ld_rt.reset)                /* in another place even */
++    {
++        choice->valid = 0;
++        choice->arriving = 1;
++    }
++}
++
++/* Once a scene is complete and it is known whether this is another place: the
++ * sun that casts the shadows, and the ambient colour, which takes a third of a
++ * second to get there unless the place is new. */
++static void ld_rt_choose_light(void)
++{
++    ld_rt_state* rt = &g_ld_rt;
++    if (rt->reset)
++    {
++        ld_rt_choose_anew(&rt->sunChoice);
++        ld_rt_choose_anew(&rt->ambientChoice);
++    }
++    u32 same = rt->sunCount;
++    for (u32 index = 0; index < rt->sunCount; index++)
++    {
++        same = ld_rt_same_sun(rt->suns[index], rt->sun) ? index : same;
++    }
++    u32 chosen = ld_rt_choose(&rt->sunChoice, rt->sunVotes, rt->sunCount, same);
++    if (chosen < rt->sunCount)
++    {
++        memcpy(rt->sun, rt->suns[chosen], sizeof(rt->sun));   /* also the same one: it may be on its way across the sky */
++    }
++    same = rt->ambientCount;
++    float nearest = 0.1f;
++    for (u32 index = 0; index < rt->ambientCount; index++)
++    {
++        const float apart = fabsf(rt->ambients[index][0] - rt->ambient[0]) + fabsf(rt->ambients[index][1] - rt->ambient[1]) +
++                            fabsf(rt->ambients[index][2] - rt->ambient[2]);
++        same = apart < nearest ? index : same;
++        nearest = apart < nearest ? apart : nearest;
++    }
++    chosen = ld_rt_choose(&rt->ambientChoice, rt->ambientVotes, rt->ambientCount, same);
++    if (chosen < rt->ambientCount)
++    {
++        memcpy(rt->ambient, rt->ambients[chosen], sizeof(rt->ambient));
++        memcpy(rt->ambientLights, rt->ambientSuns[chosen], sizeof(rt->ambientLights));
++    }
++    if (!rt->ambientChoice.valid)
++    {
++        return;
++    }
++    const float step = rt->ambientValid && !rt->reset && !rt->ambientChoice.arriving ? 0.05f : 1.0f;
++    for (u32 channel = 0; channel < 3; channel++)
++    {
++        rt->ambientNow[channel] += step * (rt->ambient[channel] - rt->ambientNow[channel]);
++        for (u32 sun = 0; sun < 2; sun++)
++        {
++            rt->sunsNow[sun][channel] += step * (rt->ambientLights[sun][channel] - rt->sunsNow[sun][channel]);
++        }
++    }
++    rt->ambientValid = 1;
++}
++
+ /* ---------------------------------------------------------------------------
+  * The light
+  * -----------------------------------------------------------------------*/
+@@ -2056,16 +2236,19 @@
+     fprintf(stderr,
+             "[rt] frame %u: %u of %u scenes lit (left alone: %u of people only, %u of several pictures, %u of another camera); %u things kept (%u "
+             "triangles), %u pieces anew (%u); a frame: %.0f draws taken in (%.0f triangles), %.0f known, %.1f without a "
+-            "pipeline, %.1f without room, %.1f after the light; ambient %.2f %.2f %.2f%s; card: structure %.2f, rays %.2f, probes %.2f, light %.2f "
++            "pipeline, %.1f without room, %.1f after the light; ambient %.2f %.2f %.2f%s, sun %.2f %.2f %.2f%s (changed %u and %u times); "
++            "card: structure %.2f, rays %.2f, probes %.2f, light %.2f "
+             "ms\n",
+             g_ld_frames, rt->statLit, rt->statScenes, rt->statAlone, rt->statQuiet, rt->statSpoiled,
+             rt->keptCount, rt->cellsKept, rt->movingCount, rt->cellsMoving, (double)rt->statDraws / frames,
+             (double)rt->statTriangles / frames, (double)rt->statSkipped / frames, (double)rt->statMissing / frames,
+             (double)rt->statFull / frames, (double)rt->statLate / frames, (double)rt->ambientNow[0], (double)rt->ambientNow[1], (double)rt->ambientNow[2],
+-            rt->room ? " (light maps)" : "", (double)times[0], (double)times[1],
++            rt->room ? " (light maps)" : "", (double)rt->sun[0], (double)rt->sun[1], (double)rt->sun[2],
++            rt->sunChoice.valid ? "" : " (none)", rt->ambientChoice.changes, rt->sunChoice.changes, (double)times[0], (double)times[1],
+             (double)times[2], (double)times[3]);
+     rt->statDraws = rt->statTriangles = rt->statSkipped = rt->statMissing = rt->statFull = rt->statLate = 0;
+     rt->statScenes = rt->statLit = rt->statAlone = rt->statQuiet = rt->statSpoiled = 0;
++    rt->ambientChoice.changes = rt->sunChoice.changes = 0;
+ }
+ 
+ /* Sends the rays and lights the scene. Needs LD_RT_TABLES free descriptor
+@@ -2103,6 +2286,12 @@
+                 rt->quiet = 20u;
+             }
+             rt->reset |= jump > 400.0f;
++            if (jump > 40.0f || same < 0.9f)
++            {
++                /* A cut. A quick turn by mouse can look like one, and does no harm: the same light leads again. */
++                ld_rt_choose_anew(&rt->sunChoice);
++                ld_rt_choose_anew(&rt->ambientChoice);
++            }
+         }
+         memcpy(rt->lastEye, eye, sizeof(eye));
+         memcpy(rt->lastAhead, ahead, sizeof(ahead));
+@@ -2142,24 +2331,7 @@
+     {
+         return;
+     }
+-    if (rt->ambientCount)
+-    {
+-        u32 most = 0;
+-        for (u32 index = 1; index < rt->ambientCount; index++)
+-        {
+-            most = rt->ambientVotes[index] > rt->ambientVotes[most] ? index : most;
+-        }
+-        const float step = rt->ambientValid && !rt->reset ? 0.05f : 1.0f;
+-        for (u32 channel = 0; channel < 3; channel++)
+-        {
+-            rt->ambientNow[channel] += step * (rt->ambients[most][channel] - rt->ambientNow[channel]);
+-            for (u32 sun = 0; sun < 2; sun++)
+-            {
+-                rt->sunsNow[sun][channel] += step * (rt->ambientSuns[most][sun][channel] - rt->sunsNow[sun][channel]);
+-            }
+-        }
+-        rt->ambientValid = 1;
+-    }
++    ld_rt_choose_light();
+     if (!rt->ambientValid)
+     {
+         return;                       /* nothing yet that says what the game's own light is */
+@@ -2205,7 +2377,7 @@
+     frame.sunlight = images->sun;
+     frame.normals = images->normals;
+     memcpy(frame.sun, rt->sun, sizeof(frame.sun));
+-    frame.sunReach = rt->sunVotes ? 200.0f : 0.0f;
++    frame.sunReach = rt->sunChoice.valid ? 200.0f : 0.0f;
+     frame.sunWidth = 0.03f;
+     for (u32 channel = 0; channel < 3; channel++)
+     {
+@@ -2214,7 +2386,8 @@
+         frame.plantAnswer[channel] = 1.0f / all;
+     }
+     frame.sunRays = ld_rt_level() > 1 ? 4u : 0u;
+-    rt->shadows = frame.sunRays && frame.sunReach > 0.0f;
++    /* Where nothing in the picture is sunlit the sun takes nothing away, and people keep the game's own shadows. */
++    rt->shadows = frame.sunRays && frame.sunReach > 0.0f && rt->sunlit;
+     frame.output = images->lit;
+ 
+     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;

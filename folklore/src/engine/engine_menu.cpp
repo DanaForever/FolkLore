@@ -17,6 +17,8 @@
 #include "engine_settings.h"
 #include "engine_saves.h"
 #include "engine_save_slots.h"
+#include "engine_save_dialog.h"
+#include "engine_overlay_pictures.h"
 #include "engine_portable.h"
 #include "engine_dlc.h"
 #include "engine_motion_watch.h"
@@ -96,6 +98,11 @@ namespace
      * ImGui's per-frame buffers need one more than that. */
     constexpr int kFramesInFlight = 3;
 
+    /* Pictures the overlay can have at once (the saves' own): the list keeps
+     * 25 rows' worth and two behind it, and those it has just let go are there
+     * for some frames yet. */
+    constexpr UINT kPicturePlaces = 64;
+
     struct ControllerState
     {
         bool connected = false;
@@ -119,6 +126,11 @@ namespace
         bool menuOpen = false;
         bool focusRequested = false;
         ID3D12DescriptorHeap* srvHeap = nullptr;
+        OverlayPictures pictures;
+        SaveDialogFonts saveDialogFonts;
+        float menuLetterSize = 0.0f;
+        uint32_t lettersWidth = 0;      /* the display the list's letters were made for */
+        uint32_t lettersHeight = 0;
         LARGE_INTEGER frequency = {};
         LARGE_INTEGER lastFrame = {};
         WORD previousButtons = 0;
@@ -721,11 +733,73 @@ namespace
         return (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
     }
 
-    bool initialize(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT format, uint32_t height)
+    /* The list of saves has Windows' own letters, each size made for the
+     * display (ImGui's own are for the menu). */
+    void addSaveDialogFonts(ImFontAtlas& fonts, uint32_t width, uint32_t height)
+    {
+        static const ImWchar kLetters[] = {0x0020, 0x017F, 0x2010, 0x2027, 0x20AC, 0x20AC, 0x2122, 0x2122, 0};
+        const float scale = std::clamp((std::min)((float)width / 1920.0f, (float)height / 1080.0f), 0.4f, 3.0f);
+        char windowsFolder[MAX_PATH] = {};
+        GetWindowsDirectoryA(windowsFolder, MAX_PATH);
+        const auto add = [&](const char* file, float size) -> ImFont*
+        {
+            for (const char* name : {file, "segoeui.ttf", "arial.ttf"})
+            {
+                const std::string path = std::string(windowsFolder) + "\\Fonts\\" + name;
+                if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+                {
+                    ImFont* const font = fonts.AddFontFromFileTTF(path.c_str(), std::round(size * scale), nullptr, kLetters);
+                    if (font)
+                    {
+                        return font;
+                    }
+                }
+            }
+            return fonts.Fonts[0];
+        };
+        menu.saveDialogFonts.heading = add("segoeuisl.ttf", SaveDialogFonts::kHeadingSize);
+        menu.saveDialogFonts.body = add("segoeui.ttf", SaveDialogFonts::kBodySize);
+        menu.saveDialogFonts.note = add("segoeui.ttf", SaveDialogFonts::kNoteSize);
+    }
+
+    /* The menu's letters, and the list's for a display of this size. Between
+     * ImGui's frames, while its DX12 backend has no texture with letters. */
+    void makeLetters(uint32_t width, uint32_t height)
+    {
+        ImFontAtlas& fonts = *ImGui::GetIO().Fonts;
+        fonts.Clear();
+        ImFontConfig fontConfig;
+        fontConfig.SizePixels = menu.menuLetterSize;
+        fonts.AddFontDefault(&fontConfig);
+        addSaveDialogFonts(fonts, width, height);
+        menu.lettersWidth = width;
+        menu.lettersHeight = height;
+    }
+
+    /* The window has another size than the list's letters were made for (the
+     * game starts in a small one and goes fullscreen a moment later). The
+     * renderer has just waited for the card before it changed its buffers, so
+     * nothing still reads the old letters. */
+    void followWindowSize(uint32_t width, uint32_t height)
+    {
+        const auto close = [](uint32_t now, uint32_t before)
+        {
+            return std::abs((int)now - (int)before) * 50 <= (int)before;
+        };
+        if (close(width, menu.lettersWidth) && close(height, menu.lettersHeight))
+        {
+            return;
+        }
+        ImGui_ImplDX12_InvalidateDeviceObjects();
+        makeLetters(width, height);
+    }
+
+    bool initialize(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT format, uint32_t width,
+                    uint32_t height)
     {
         D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
         heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        heapDesc.NumDescriptors = 1;
+        heapDesc.NumDescriptors = 1 + kPicturePlaces;
         heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&menu.srvHeap))))
         {
@@ -750,10 +824,10 @@ namespace
         style.Colors[ImGuiCol_WindowBg].w = 0.92f;
 
         const float scale = height >= 720 ? (float)height / 720.0f : 1.0f;
-        ImFontConfig fontConfig;
-        fontConfig.SizePixels = 15.0f * scale;
-        io.Fonts->AddFontDefault(&fontConfig);
+        menu.menuLetterSize = 15.0f * scale;
+        makeLetters(width, height);
         style.ScaleAllSizes(scale);
+        menu.pictures.start(device, menu.srvHeap, 1, kPicturePlaces);
 
         ImGui_ImplDX12_InitInfo initInfo;
         initInfo.Device = device;
@@ -799,6 +873,92 @@ namespace
         io.AddKeyEvent(ImGuiKey_RightArrow, focused && keyDown(VK_RIGHT));
         io.AddKeyEvent(ImGuiKey_Enter, focused && keyDown(VK_RETURN));
         io.AddKeyEvent(ImGuiKey_Space, focused && keyDown(VK_SPACE));
+    }
+
+    /* For the list of saves: the controller, the keys the game's buttons are
+     * on, and the keys menus usually have. */
+    SaveDialogInput readSaveDialogInput(const ControllerState& controller, bool focused)
+    {
+        const auto action = [](const char* key)
+        {
+            int number = 0;
+            while (number < kInputActionCount && std::strcmp(engineInputAction(number).key, key) != 0)
+            {
+                number++;
+            }
+            return number;
+        };
+        static const int kUp = action("dpad_up");
+        static const int kMoveUp = action("move_up");
+        static const int kDown = action("dpad_down");
+        static const int kMoveDown = action("move_down");
+        static const int kLeft = action("dpad_left");
+        static const int kMoveLeft = action("move_left");
+        static const int kRight = action("dpad_right");
+        static const int kMoveRight = action("move_right");
+        static const int kL1 = action("l1");
+        static const int kR1 = action("r1");
+        static const int kCross = action("cross");
+        static const int kCircle = action("circle");
+        static const int kTriangle = action("triangle");
+        const EngineSettings& settings = engineSettings();
+        const auto bound = [&settings](int number)
+        {
+            if (!settings.keyboardMouse || number >= kInputActionCount)
+            {
+                return false;
+            }
+            for (const int code : settings.inputBindings[(size_t)number])
+            {
+                if (code > 0 && code < 256 && keyDown(code))
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        SaveDialogInput input;
+        if (focused && !keyDown(VK_MENU))
+        {
+            input.up = keyDown(VK_UP) || bound(kUp) || bound(kMoveUp);
+            input.down = keyDown(VK_DOWN) || bound(kDown) || bound(kMoveDown);
+            input.left = keyDown(VK_LEFT) || bound(kLeft) || bound(kMoveLeft);
+            input.right = keyDown(VK_RIGHT) || bound(kRight) || bound(kMoveRight);
+            input.pageUp = keyDown(VK_PRIOR) || bound(kL1);
+            input.pageDown = keyDown(VK_NEXT) || bound(kR1);
+            input.confirm = keyDown(VK_RETURN) || bound(kCross);
+            input.back = keyDown(VK_ESCAPE) || bound(kCircle);
+            input.remove = keyDown(VK_DELETE) || bound(kTriangle);
+        }
+        /* Keys that were down with Alt (Alt+Enter changes to fullscreen and
+         * back, and the window may lose the focus on the way) or as the window
+         * came to the front count once all of them have been let go. */
+        static bool keysCount = false;
+        if (!focused || keyDown(VK_MENU))
+        {
+            keysCount = false;
+        }
+        else if (!keysCount)
+        {
+            keysCount = !(input.up || input.down || input.left || input.right || input.pageUp || input.pageDown ||
+                          input.confirm || input.back || input.remove);
+        }
+        if (!keysCount)
+        {
+            input = SaveDialogInput();
+        }
+        const SHORT stickThreshold = 16000;
+        const WORD buttons = controller.buttons;
+        input.up |= (buttons & XINPUT_GAMEPAD_DPAD_UP) || controller.leftStickY > stickThreshold;
+        input.down |= (buttons & XINPUT_GAMEPAD_DPAD_DOWN) || controller.leftStickY < -stickThreshold;
+        input.left |= (buttons & XINPUT_GAMEPAD_DPAD_LEFT) || controller.leftStickX < -stickThreshold;
+        input.right |= (buttons & XINPUT_GAMEPAD_DPAD_RIGHT) || controller.leftStickX > stickThreshold;
+        input.pageUp |= (buttons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
+        input.pageDown |= (buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0;
+        input.confirm |= (buttons & XINPUT_GAMEPAD_A) != 0;
+        input.back |= (buttons & XINPUT_GAMEPAD_B) != 0;
+        input.remove |= (buttons & XINPUT_GAMEPAD_Y) != 0;
+        return input;
     }
 
     void updatePerformance(double frameSeconds)
@@ -867,11 +1027,15 @@ namespace
             saveNotice.failures = failures;
         }
         const unsigned long long nowMs = GetTickCount64();
-        if (failures != saveNotice.failures)
+        if (failures != saveNotice.failures && !engineSaveDialogOpen())
         {
             saveNotice.failed = true;
             saveNotice.shownUntil = nowMs + kSaveNoticeMs + 1500;
             std::fprintf(stderr, "[engine] save notice: save failed (%u failed so far)\n", failures);
+        }
+        else if (saves != saveNotice.saves && engineSaveDialogOpen())
+        {
+            std::fprintf(stderr, "[engine] game saved (%u saves so far)\n", saves);     /* the list says so itself */
         }
         else if (saves != saveNotice.saves)
         {
@@ -1610,9 +1774,14 @@ namespace
         menu.snapshots = saveSnapshotList();
         menu.gameSaveCount = saveDataCount();
         const char* selected = std::getenv("PS3_SAVEDATA_SELECT");
-        const std::string directory = selected ? selected : "";
+        if (!selected || !*selected)
+        {
+            menu.saveSlotText = "The game shows its list of saves whenever it loads or saves.";
+            return;
+        }
+        const std::string directory = selected;
         const size_t digits = directory.find_last_not_of("0123456789");
-        if (directory.empty() || digits == std::string::npos || digits + 1 >= directory.size())
+        if (digits == std::string::npos || digits + 1 >= directory.size())
         {
             menu.saveSlotText.clear();
             return;
@@ -1642,6 +1811,13 @@ namespace
             menu.pendingRestore.clear();
             refreshSaveSnapshots();
         }
+        /* The list of saves shows what was there when it opened. */
+        const bool listOpen = engineSaveDialogOpen();
+        if (listOpen)
+        {
+            ImGui::TextDisabled("To restore a snapshot, close the list of saves first.");
+        }
+        ImGui::BeginDisabled(listOpen);
         const size_t shown = menu.snapshots.size() < 8 ? menu.snapshots.size() : 8;
         for (size_t index = 0; index < shown; index++)
         {
@@ -1665,6 +1841,7 @@ namespace
             ImGui::Text("%s  (%d save%s)", snapshot.name.c_str(), snapshot.saveCount, snapshot.saveCount == 1 ? "" : "s");
             ImGui::PopID();
         }
+        ImGui::EndDisabled();
         if (menu.snapshots.size() > shown)
         {
             ImGui::TextDisabled("...and %d older in save_snapshots", (int)(menu.snapshots.size() - shown));
@@ -1946,7 +2123,7 @@ namespace
 
         /* Toggle input: L3 + R3 pressed together, F1, or Escape/Circle to
          * close. Edge-triggered so holding the chord does not flicker. */
-        const ControllerState controller = readController();
+        ControllerState controller = readController();
         const bool focused = ourWindowHasFocus();
         const WORD chord = XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB;
         const bool chordNow = (controller.buttons & chord) == chord;
@@ -1954,6 +2131,7 @@ namespace
         const bool toggleKey = focused && keyDown(VK_F1);
         const bool escapeKey = focused && keyDown(VK_ESCAPE);
         const WORD pressed = (WORD)(controller.buttons & ~menu.previousButtons);
+        const bool menuWasOpen = menu.menuOpen;
         /* Start (or Enter, the key mapped to it) during the opening logos
          * skips the still logos that are left (EngineSettings::LogoSkip). */
         if (!menu.menuOpen && ((pressed & XINPUT_GAMEPAD_START) || (focused && keyDown(VK_RETURN))))
@@ -2048,8 +2226,6 @@ namespace
                 menu.pendingRestore.clear();
             }
         }
-        g_cellpad_block_guest_input = menu.menuOpen ? 1 : 0;
-
         /* Alt+Enter toggles fullscreen in the window itself; keep the
          * setting (and the ini) in step so the next launch starts the same. */
         {
@@ -2072,11 +2248,22 @@ namespace
         menu.lastFrame = now;
         updatePerformance(frameSeconds);
 
+        const SaveDialogInput saveDialogInput =
+            engineSaveDialogHoldsInput() ? readSaveDialogInput(controller, focused) : SaveDialogInput();
+        /* A press that closes the menu is not one for the list under it. */
+        const bool listening = !menu.menuOpen && !menuWasOpen;
+        bool inFront = focused;
+        const bool showSaveDialog = engineSaveDialogUpdate(saveDialogInput, listening, inFront, frameSeconds);
+        g_cellpad_block_guest_input = menu.menuOpen || engineSaveDialogHoldsInput() ? 1 : 0;
+        if (menu.initialized)
+        {
+            menu.pictures.beginFrame((ID3D12GraphicsCommandList*)list);
+        }
         const bool showOverlay = engineSettings().showPerformanceOverlay;
         const bool showSaveNotice = updateSaveNotice();
         unsigned watchSecondsLeft = 0;
         const bool showWatch = engineMotionWatchActive(&watchSecondsLeft);
-        if (!menu.menuOpen && !showOverlay && !showSaveNotice && !showWatch)
+        if (!menu.menuOpen && !showSaveDialog && !showOverlay && !showSaveNotice && !showWatch)
         {
             return;     /* nothing to draw: no ImGui work at all */
         }
@@ -2089,14 +2276,20 @@ namespace
             menu.startAmbientOcclusion = engineSettings().ambientOcclusion;
             menu.startDlss = engineSettings().dlss;
             menu.startAudioOutput = engineSettings().audioOutput;
-            if (!initialize((ID3D12Device*)device, (ID3D12CommandQueue*)queue, (DXGI_FORMAT)format, height))
+            if (!initialize((ID3D12Device*)device, (ID3D12CommandQueue*)queue, (DXGI_FORMAT)format, width, height))
             {
                 menu.failed = true;
                 menu.menuOpen = false;
                 g_cellpad_block_guest_input = 0;
+                engineSaveDialogCannotDraw();
                 return;
             }
+            menu.pictures.beginFrame((ID3D12GraphicsCommandList*)list);
             QueryPerformanceCounter(&menu.lastFrame);
+        }
+        else
+        {
+            followWindowSize(width, height);
         }
 
         ImGuiIO& io = ImGui::GetIO();
@@ -2116,6 +2309,10 @@ namespace
 
         ImGui_ImplDX12_NewFrame();
         ImGui::NewFrame();
+        if (showSaveDialog)
+        {
+            engineSaveDialogDraw(menu.pictures, menu.saveDialogFonts, (float)width, (float)height);
+        }
         if (showOverlay)
         {
             drawPerformanceOverlay();

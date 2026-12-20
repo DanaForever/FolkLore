@@ -1,0 +1,1171 @@
+diff --git a/libs/video/rsx_frame_pace.h b/libs/video/rsx_frame_pace.h
+--- a/libs/video/rsx_frame_pace.h
++++ b/libs/video/rsx_frame_pace.h
+@@ -14,6 +14,10 @@
+  * picture must come is not assumed but learned from the ones that came too
+  * late: next to nothing when Windows hands pictures straight to the display,
+  * more than a refresh when it composes them.
++ *
++ * All that is for a display that refreshes at a fixed rate. One that follows
++ * the pictures (G-SYNC) takes each when it comes, so there it is for the
++ * times of presenting to be even: rsx_free_pace, at the end.
+  */
+ #ifndef RSX_FRAME_PACE_H
+ #define RSX_FRAME_PACE_H
+@@ -188,4 +192,113 @@ static inline double rsx_pace_interval(const rsx_frame_pace* pace)
+     return pace->refresh * (double)(pace->hold * pace->pictures) + pace->offset;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * A display that follows the pictures
++ * -----------------------------------------------------------------------*/
++
++/* How long a picture has to stay at least, for two of them from each of
++ * `frames` frames a second (0: as many as the display takes). Right at the
++ * display's highest rate pictures would wait for it again, as without variable
++ * refresh, and be older when they are seen: so each stays 1/3600 s longer than
++ * a refresh. That is the limit NVIDIA's own low latency mode keeps with G-SYNC
++ * (116 a second for 120 Hz, 138 for 144, 225 for 240). */
++static inline double rsx_free_apart(double refreshSeconds, int32_t frames)
++{
++    const double shortest = refreshSeconds + 1.0 / 3600.0;
++    const double asked = frames > 0 ? 0.5 / (double)frames : 0.0;
++    return asked > shortest ? asked : shortest;
++}
++
++#define RSX_FREE_KEPT 9u                   /* frames looked back on */
++
++typedef struct rsx_free_pace
++{
++    double shortest;                       /* seconds a picture has to stay at the very least */
++    double apart;                          /* ... and should (rsx_free_apart) */
++    double ownAt;                          /* when the last frame's own picture went up */
++    double readyAt;                        /* when that frame was there to be shown */
++    double took[RSX_FREE_KEPT];            /* seconds between the last frames */
++    uint32_t frames;
++    double step;                           /* ... and what they are taken to be now */
++} rsx_free_pace;
++
++static inline void rsx_free_begin(rsx_free_pace* pace, double refreshSeconds, double apart)
++{
++    memset(pace, 0, sizeof(*pace));
++    pace->shortest = refreshSeconds + 0.00005;
++    pace->apart = apart;
++    pace->step = 2.0 * apart;
++}
++
++/* How far apart the frames are of late: the middle one of the last few, so that
++ * a single long one does not slow down those after it. No less than the limiter
++ * keeps them. */
++static inline double rsx_free_step(const rsx_free_pace* pace)
++{
++    const double least = 2.0 * pace->apart;
++    if (pace->frames < RSX_FREE_KEPT)
++    {
++        return least;
++    }
++    double sorted[RSX_FREE_KEPT];
++    for (uint32_t index = 0; index < RSX_FREE_KEPT; index++)
++    {
++        uint32_t place = index;
++        for (; place > 0 && sorted[place - 1u] > pace->took[index]; place--)
++        {
++            sorted[place] = sorted[place - 1u];
++        }
++        sorted[place] = pace->took[index];
++    }
++    const double middle = sorted[RSX_FREE_KEPT / 2u];
++    return middle > least ? middle : least;
++}
++
++/* A frame is finished, at `ready`, and the one before it has been shown.
++ * Returns when its own picture should go up, and in `madeAt` when the made one
++ * before it, or 0 when there is no time for that: the next frame is finished
++ * as well (`behind`). `made`: there is one.
++ *
++ * Frames are not finished quite evenly. Showing each as it comes would show
++ * that, so they go up one step after the other. A late one moves all that
++ * follow back, and from there they come a little faster than the game makes
++ * them until nothing waits longer than it has to. */
++static inline double rsx_free_next(rsx_free_pace* pace, double ready, int made, int behind, double* madeAt)
++{
++    pace->took[pace->frames++ % RSX_FREE_KEPT] = ready - pace->readyAt;
++    pace->readyAt = ready;
++    pace->step = rsx_free_step(pace);
++    const double step = pace->step;
++    double own = 0.0;
++    *madeAt = 0.0;
++    if (behind)
++    {
++        own = pace->ownAt + pace->shortest;
++        own = own > ready ? own : ready;
++    }
++    else
++    {
++        const double earliest = made ? ready + 0.5 * step : ready;
++        const double even = pace->ownAt + step;
++        own = earliest;
++        if (even > earliest)
++        {
++            double faster = (even - earliest) * 0.125;
++            const double most = step - 2.0 * pace->shortest;
++            faster = faster < most ? faster : most;
++            own = even - faster;
++        }
++        if (made)
++        {
++            *madeAt = own - 0.5 * step;
++            if (*madeAt < pace->ownAt + pace->shortest)
++            {
++                *madeAt = pace->ownAt + pace->shortest;
++            }
++        }
++    }
++    pace->ownAt = own;
++    return own;
++}
++
+ #endif
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -176,6 +176,12 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+ #define MAX_SURFACES     64
+ #define MAX_TEXTURES     1024
+ #define MAX_RETIRED_TEXTURES 4096
++/* The present pass's filters (k_ld_present_hlsl). */
++#define LD_PRESENT_SCALE 0
++#define LD_PRESENT_FXAA  1
++#define LD_PRESENT_BOX   2
++#define LD_PRESENT_COPY  3               /* the picture as it is, with its alpha (ld_dlss_take_twin) */
++#define LD_PRESENT_FILTERS 4u
+ #define MAX_VTEX         64
+ #define MAX_SAMPLERS     128
+ /*
+@@ -355,6 +361,8 @@ typedef struct {
+     int cleared;
+     int had_write;
+     int snapshot_valid;
++    ID3D12Resource* again;    /* a second one, for UI that goes into two pictures (ld_fg_before_draw); in DEPTH_WRITE */
++    int again_same;           /* it holds what `tex` does */
+     u64 draws;
+     u64 depth_test_draws;
+     u64 depth_write_draws;
+@@ -571,8 +579,8 @@ typedef struct {
+     HWND                       window;
+     u32                        bb_w, bb_h;
+     ID3D12RootSignature*       present_rootsig;
+-    ID3D12PipelineState*       present_pso[3];   /* scale, FXAA, box downsample */
+-    ID3D12PipelineState*       present_pso_float[3]; /* the same, unclamped, into an FP16 composite */
++    ID3D12PipelineState*       present_pso[LD_PRESENT_FILTERS];
++    ID3D12PipelineState*       present_pso_float[LD_PRESENT_FILTERS]; /* the same, unclamped, into an FP16 composite */
+     ID3D12Resource*            present_movie;    /* host movie frame, SRV_PRESENT_MOVIE */
+     u32                        present_movie_w, present_movie_h;
+     /* HDR output (ld_hdr_*): the back buffer's format, the final pass, the
+@@ -1204,7 +1212,7 @@ static void ld_present_measure_init(void)
+ extern u64 cellGcm_flip_pad_ns(u32 flip);
+ static void ld_note_delay(u32 flip, double later)
+ {
+-    static struct { u32 present; u64 read; double later; } shown[32];
++    static struct { u32 present; u64 read; double later; double at; } shown[32];
+     static u32 lastSeen = 0;
+     static double sum = 0.0;
+     static double worst = 0.0;
+@@ -1215,6 +1223,11 @@ static void ld_note_delay(u32 flip, double later)
+     {
+         return;
+     }
++    LARGE_INTEGER frequency;
++    LARGE_INTEGER counter;
++    QueryPerformanceFrequency(&frequency);
++    QueryPerformanceCounter(&counter);
++    shown[present & 31u].at = (double)counter.QuadPart / (double)frequency.QuadPart;
+     shown[present & 31u].present = present;
+     shown[present & 31u].read = flip ? cellGcm_flip_pad_ns(flip) : 0;
+     shown[present & 31u].later = later;
+@@ -1225,13 +1238,18 @@ static void ld_note_delay(u32 flip, double later)
+         return;
+     }
+     lastSeen = statistics.PresentCount;
+-    const u32 at = statistics.PresentCount & 31u;
+-    if (shown[at].present == statistics.PresentCount && shown[at].read)
++    /* With G-SYNC the count is ahead of the display at times: a picture that
++     * went up before it was presented was not the one. */
++    const double wentUp = (double)statistics.SyncQPCTime.QuadPart / (double)frequency.QuadPart;
++    u32 number = statistics.PresentCount;
++    for (u32 back = 0; back < 3u && shown[number & 31u].present == number && shown[number & 31u].at > wentUp; back++)
+     {
+-        LARGE_INTEGER frequency;
+-        QueryPerformanceFrequency(&frequency);
+-        const double delay = 1000.0 * ((double)statistics.SyncQPCTime.QuadPart / (double)frequency.QuadPart + shown[at].later) -
+-                             (double)shown[at].read / 1.0e6;
++        number--;
++    }
++    const u32 at = number & 31u;
++    if (shown[at].present == number && shown[at].read)
++    {
++        const double delay = 1000.0 * (wentUp + shown[at].later) - (double)shown[at].read / 1.0e6;
+         if (delay > 0.0 && delay < 500.0)
+         {
+             sum += delay;
+@@ -6508,6 +6526,9 @@ static int honor_zeta_track(void)
+     return enabled;
+ }
+ 
++/* Descriptors: g.depth, one for every zeta, and one for every second zeta. */
++#define DSV_AGAIN_BASE (1u + MAX_SURFACES)
++#define DSV_COUNT (1u + 2u * MAX_SURFACES)
+ static D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle(u32 slot)
+ {
+     D3D12_CPU_DESCRIPTOR_HANDLE h;
+@@ -6622,6 +6643,11 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+             retire_texture(old->snapshot);
+             old->snapshot = NULL;
+         }
++        if (old->again) {
++            retire_texture(old->again);
++            old->again = NULL;
++            old->again_same = 0;
++        }
+     }
+ 
+     D3D12_HEAP_PROPERTIES hp = {0};
+@@ -7699,7 +7725,7 @@ static void ld_pso_index_insert(u64 key, u32 entryIndex)
+  * new effect used to stall the frame it first appeared in for as long as
+  * fxc took over its shaders -- the hitch the first time each effect played.
+  * Until the job finishes, draws needing the PSO are skipped (the effect
+- * appears a few frames late, once). */
++ * appears a few frames late, once), unless that is soon (ld_pso_wait). */
+ typedef struct ld_pso_job {
+     u32 entryIndex;
+     char* vertexSource;
+@@ -7782,6 +7808,39 @@ static int ld_pso_job_submit(u32 entryIndex, const char* vertexSource, const cha
+     return 1;
+ }
+ 
++/* Waits for the PSO of entry `entryIndex` to be built, but for no more than
++ * LD_PSO_PATIENCE_NS in all of one frame. Returns whether it is. With its
++ * shaders in the disk cache that takes 0.1 ms, seldom 1 ms (105 of them in two
++ * minutes of fights in the Faery Realm, 2026-12-20), while a frame that lacks a
++ * draw is not shown at all (holdFrame in rsx_live_draw_present): each used to
++ * be a stutter. A shader that has to be compiled first takes far longer. */
++#define LD_PSO_PATIENCE_NS 4000000ull
++static int ld_pso_wait(u32 entryIndex)
++{
++    static u32 frame = UINT32_MAX;
++    static u64 spent = 0;
++    if (frame != g_ld_frames)
++    {
++        frame = g_ld_frames;
++        spent = 0;
++    }
++    const u64 begin = gcm_perf_now_ns();
++    u64 now = begin;
++    int built = 1;
++    while (InterlockedCompareExchange(&g.psos[entryIndex].pending, 0, 0))
++    {
++        if (spent + (now - begin) >= LD_PSO_PATIENCE_NS)
++        {
++            built = 0;
++            break;
++        }
++        SwitchToThread();
++        now = gcm_perf_now_ns();
++    }
++    spent += now - begin;
++    return built;
++}
++
+ /* Shutdown: let queued compiles finish before the device goes. */
+ static void ld_pso_jobs_wait(void)
+ {
+@@ -8758,7 +8817,7 @@ static ID3D12PipelineState* get_pso(
+             g_ld_current_pso.colour_attr = g.psos[found].colour_attr;
+             g_ld_current_pso.const_first = g.psos[found].const_first;
+             g_ld_current_pso.const_count = g.psos[found].const_count;
+-            if (InterlockedCompareExchange(&g.psos[found].pending, 0, 0)) {
++            if (!ld_pso_wait(found)) {
+                 InterlockedIncrement(&g_ld_pso_draws_skipped);
+                 return NULL;             /* still compiling (ld_pso_job) */
+             }
+@@ -8966,7 +9025,9 @@ static ID3D12PipelineState* get_pso(
+     if (vi > 0 && fi > 0) {
+         if (ld_pso_job_submit(entryIndex, vs_hlsl, ps_hlsl, &rs, masked_layout,
+                               packed_payload)) {
+-            InterlockedIncrement(&g_ld_pso_draws_skipped);
++            if (!ld_pso_wait(entryIndex)) {
++                InterlockedIncrement(&g_ld_pso_draws_skipped);
++            }
+         } else {
+             pso = build_pso(
+                 vs_hlsl, ps_hlsl, &rs, masked_layout, packed_payload);
+@@ -8977,9 +9038,7 @@ static ID3D12PipelineState* get_pso(
+     }
+     g.n_psos++;
+     ld_pso_index_insert(key, entryIndex);
+-    if (InterlockedCompareExchange(&g.psos[entryIndex].pending, 0, 0))
+-        return NULL;
+-    return g.psos[entryIndex].pso;
++    return (ID3D12PipelineState*)InterlockedCompareExchangePointer((PVOID volatile*)&g.psos[entryIndex].pso, NULL, NULL);
+ }
+ 
+ static int ld_upload_pixel_constants(u32* out_offset)
+@@ -10546,8 +10605,10 @@ static void ld_hdr_tone_map_scene(u32 target);
+ static int ld_fg_running(void);
+ static int ld_fg_ui_begins(u32 target, u32 sourceCount);
+ static void ld_fg_make(u32 target);
+-static void ld_fg_draw_again(u32 target, u32 targetCount, const D3D12_CPU_DESCRIPTOR_HANDLE* depthStencil, int indexed,
+-                             u32 vertexCount);
++static int ld_fg_draws_twice(u32 target);
++static void ld_fg_before_draw(u32 target, u32 targetCount, u32 depthSlot);
++static void ld_fg_draw_again(u32 target, u32 targetCount, u32 depthSlot, const D3D12_CPU_DESCRIPTOR_HANDLE* depthStencil,
++                             int indexed, u32 vertexCount);
+ static void ld_fg_note_drawing(void);
+ static void ld_fg_idle(void);
+ 
+@@ -12584,7 +12645,7 @@ static int ld_repeat_draw(u32 primitive)
+         previous->epoch != g_ld_ring_epoch || previous->frame != g_ld_frames ||
+         previous->stateGeneration != g.rsx.state_generation || previous->vpGeneration != g.rsx.vp_generation ||
+         previous->primitive != primitive || dc.inl || dc.n_arr != previous->arrayCount ||
+-        dc.n_idx != previous->indexBatchCount)
++        dc.n_idx != previous->indexBatchCount || ld_fg_draws_twice(previous->targets[0]))
+     {
+         return 0;
+     }
+@@ -12702,6 +12763,7 @@ static int ld_repeat_draw(u32 primitive)
+             depth->had_write = 1;
+             depth->written_at = ++g_ld_zeta_writes;
+         }
++        depth->again_same = 0;
+     }
+     g_ld_stats.groups_executed++;
+     g_ld_repeat_hits++;
+@@ -13650,6 +13712,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                     1.0f, 0, 0, NULL);
+                 z->cleared = 1;
+                 z->had_write = 0;
++                z->again_same = 0;
+                 g_ld_stats.implicit_depth_clears++;
+             }
+         } else if (!g.depth_cleared) {
+@@ -13659,6 +13722,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             g_ld_stats.implicit_depth_clears++;
+         }
+     }
++    ld_fg_before_draw(target, n_mrt, current_zslot);
+     {
+         D3D12_CPU_DESCRIPTOR_HANDLE rtvs[4];
+         rtvs[0] = rtv;
+@@ -13896,7 +13960,11 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     }
+     if (!softShadowDrawn)
+     {
+-        ld_fg_draw_again(target, n_mrt, have_dsv ? &dsv : NULL, indexed, n_tri);
++        ld_fg_draw_again(target, n_mrt, current_zslot, have_dsv ? &dsv : NULL, indexed, n_tri);
++    }
++    else
++    {
++        ld_fg_overwritten(target);
+     }
+     if (dlssJittered)
+     {
+@@ -14216,6 +14284,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+                 }
+                 g.list->lpVtbl->ClearDepthStencilView(g.list, dsv_handle(1u + fullIndex), clear_flags, cd,
+                                                       z16 ? (UINT8)0 : (UINT8)(zs & 0xFFu), 0, NULL);
++                full->again_same = 0;
+                 if (mask & RSX_CLEAR_DEPTH)
+                 {
+                     full->had_write = 0;
+@@ -14225,6 +14294,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+         }
+         if (zslot) {
+             g.zdepths[zslot - 1].cleared = 1;
++            g.zdepths[zslot - 1].again_same = 0;
+             if (mask & RSX_CLEAR_DEPTH) {
+                 g.zdepths[zslot - 1].had_write = 0;
+                 /* Each guest zeta owns a distinct live resource.  A clear
+@@ -14454,12 +14524,12 @@ static const char k_ld_present_hlsl[] =
+     "        finalUv.x += finalOffset * stepLength;\n"
+     "    }\n"
+     "    return float4(fetchColor(finalUv), 1.0);\n"
++    "}\n"
++    "float4 presentCopyPs(PresentVertex input) : SV_Target\n"
++    "{\n"
++    "    return sourceImage.SampleLevel(linearClamp, input.uv, 0.0);\n"
+     "}\n";
+ 
+-#define LD_PRESENT_SCALE 0
+-#define LD_PRESENT_FXAA  1
+-#define LD_PRESENT_BOX   2
+-
+ static ID3DBlob* ld_present_compile(const char* entryPoint, const char* profile, int floatImage)
+ {
+     const D3D_SHADER_MACRO macros[2] = {{floatImage ? "LD_FLOAT_IMAGE" : NULL, floatImage ? "1" : NULL}, {NULL, NULL}};
+@@ -14547,13 +14617,14 @@ static int make_present_pipeline(void)
+     {
+         return -1;
+     }
+-    static const char* const pixelEntries[3] = { "presentScalePs", "presentFxaaPs", "presentBoxPs" };
++    static const char* const pixelEntries[LD_PRESENT_FILTERS] = {"presentScalePs", "presentFxaaPs", "presentBoxPs",
++                                                                 "presentCopyPs"};
+     int created = 0;
+-    /* Each filter twice: into an 8-bit image, and (0 + 3) unclamped into FP16. */
+-    for (u32 pipelineIndex = 0; pipelineIndex < 6; pipelineIndex++)
++    /* Each filter twice: into an 8-bit image, and then unclamped into FP16. */
++    for (u32 pipelineIndex = 0; pipelineIndex < 2u * LD_PRESENT_FILTERS; pipelineIndex++)
+     {
+-        const u32 variant = pipelineIndex % 3u;
+-        const int floatImage = pipelineIndex >= 3u;
++        const u32 variant = pipelineIndex % LD_PRESENT_FILTERS;
++        const int floatImage = pipelineIndex >= LD_PRESENT_FILTERS;
+         ID3D12PipelineState** destination = floatImage ? &g.present_pso_float[variant] : &g.present_pso[variant];
+         ID3DBlob* pixelShader = ld_present_compile(pixelEntries[variant], "ps_5_0", floatImage);
+         if (!pixelShader)
+@@ -14594,7 +14665,7 @@ static int make_present_pipeline(void)
+     {
+         return -1;
+     }
+-    fprintf(stderr, "[present] present pass ready (%d of 6 filters)\n", created);
++    fprintf(stderr, "[present] present pass ready (%d of %u filters)\n", created, 2u * LD_PRESENT_FILTERS);
+     return 0;
+ }
+ 
+@@ -17156,7 +17227,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+     /* depth */
+     D3D12_DESCRIPTOR_HEAP_DESC dhd = {0};
+     dhd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+-    dhd.NumDescriptors = 1 + MAX_SURFACES;
++    dhd.NumDescriptors = DSV_COUNT;
+     g.dev->lpVtbl->CreateDescriptorHeap(g.dev, &dhd, &IID_ID3D12DescriptorHeap, (void**)&g.dsv_heap);
+     g.dsv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(
+         g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+@@ -19871,12 +19942,16 @@ void rsx_live_draw_shutdown(void)
+     ld_ao_stop();
+     ld_dlss_stop();
+     for (u32 i = 0; i < g.n_psos; i++) if (g.psos[i].pso) g.psos[i].pso->lpVtbl->Release(g.psos[i].pso);
+-    for (u32 variant = 0; variant < 3; variant++)
++    for (u32 variant = 0; variant < LD_PRESENT_FILTERS; variant++)
+     {
+         if (g.present_pso[variant])
+         {
+             g.present_pso[variant]->lpVtbl->Release(g.present_pso[variant]);
+         }
++        if (g.present_pso_float[variant])
++        {
++            g.present_pso_float[variant]->lpVtbl->Release(g.present_pso_float[variant]);
++        }
+     }
+     if (g.present_rootsig) g.present_rootsig->lpVtbl->Release(g.present_rootsig);
+     if (g.present_movie) g.present_movie->lpVtbl->Release(g.present_movie);
+diff --git a/libs/video/rsx_live_draw_dlss.h b/libs/video/rsx_live_draw_dlss.h
+--- a/libs/video/rsx_live_draw_dlss.h
++++ b/libs/video/rsx_live_draw_dlss.h
+@@ -1049,9 +1049,13 @@ static void ld_dlss_follow_draw(u32 target, u32 depthSlot, const u32* sources, u
+     {
+         if (solid)
+         {
++            /* What comes after the scene has gone to the screen is not in this
++             * picture: in the Netherworld the creatures are drawn once more, on
++             * their own, into a buffer of fading trails (0x3440000) that the
++             * next frame's scene gets laid over it. */
+             dlss->flow.scene = 1;
+             dlss->flow.pending |= !dlss->flow.resolved;
+-            dlss->flow.mixed |= surface->dlss_flat == g.dlss_picture;
++            dlss->flow.mixed |= !dlss->flow.resolved && surface->dlss_flat == g.dlss_picture;
+             surface->dlss_picture = g.dlss_picture;
+             surface->dlss_zslot = depthSlot;
+             return;
+@@ -1236,13 +1240,15 @@ static int ld_dlss_result_is(u32 index)
+ }
+ 
+ /* Brings the picture in surface `twinIndex` into `target`, as DLSS finished it
+- * if it did. One descriptor table. */
++ * if it did, with its alpha: the Netherworld's trails of light are laid over
++ * the scene by theirs, and without it they covered everything with black. One
++ * descriptor table. */
+ static void ld_dlss_take_twin(u32 target, u32 twinIndex)
+ {
+     surface_t* surface = &g.surfaces[target];
+     surface_t* twin = &g.surfaces[twinIndex];
+     ID3D12PipelineState* pipeline =
+-        surface->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? g.present_pso_float[0] : g.present_pso[0];
++        surface->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? g.present_pso_float[LD_PRESENT_COPY] : g.present_pso[LD_PRESENT_COPY];
+     u32 slots[SRV_TABLE_SIZE];
+     for (u32 slotIndex = 0; slotIndex < SRV_TABLE_SIZE; slotIndex++)
+     {
+@@ -1319,7 +1325,7 @@ static int ld_dlss_sync_twin(u32 target)
+             g.srv_ring_used = ld_srv_base();
+             g_ld_ring_epoch++;
+         }
+-        if (ld_surface_dlss_sized(surface) && twin->dlss_flat == g.dlss_picture &&
++        if (ld_surface_dlss_sized(surface) && twin->dlss_flat == g.dlss_picture && !g_ld_dlss.flow.resolved &&
+             (rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u))
+         {
+             g_ld_dlss.flow.mixed = 1;
+diff --git a/libs/video/rsx_live_draw_framegen.h b/libs/video/rsx_live_draw_framegen.h
+--- a/libs/video/rsx_live_draw_framegen.h
++++ b/libs/video/rsx_live_draw_framegen.h
+@@ -18,7 +18,9 @@
+  * finished frames are kept in textures (ld_fg_slot) and a thread of its own
+  * (ld_fg_show_thread) copies them to the screen, on a queue of its own, while
+  * the renderer goes on. Each picture stays a whole number of refreshes: the
+- * display spaces them, not a timer.
++ * display spaces them, not a timer. With G-SYNC it is the other way round: the
++ * display shows each when it comes, so a timer spaces them, and not quite as
++ * close as the display could take them (ld_fg_show_free, rsx_free_pace).
+  *
+  * The delay. All that queueing makes what is seen older. NVIDIA Reflex
+  * (rsx_reflex.h) is the frame limiter that goes with this: it holds the game
+@@ -40,11 +42,27 @@
+ /* The showing thread's command allocators: more than it can have under way. */
+ #define LD_FG_LISTS 8u
+ 
++/* Why a frame is shown alone, for the [framegen] log line. */
++typedef enum {
++    LD_FG_NO_SCENE,               /* no 3D scene that DLSS made: a menu, a message, loading */
++    LD_FG_PAGE,                   /* its 3D is put together on a page */
++    LD_FG_OWN_PACE,               /* a movie, or no pace for two pictures */
++    LD_FG_NO_DEPTH,               /* DLSS did not get the scene's depth */
++    LD_FG_CUT,                    /* it does not follow the last one: a cut, a pause, a camera not found */
++    LD_FG_UNFINISHED,             /* draws left out, their pipelines are still being built */
++    LD_FG_UI_DEPTH,               /* its UI uses the depth or stencil buffer */
++    LD_FG_OVERWRITTEN,            /* something was cleared or copied over the picture */
++    LD_FG_REASONS
++} ld_fg_reason;
++static const char* const k_ld_fg_reasons[LD_FG_REASONS] = {
++    "no 3D", "page", "own pace", "no depth", "cut", "unfinished", "UI with depth", "overwritten"};
++
+ typedef struct {
+     ID3D12Resource* pictures[2];  /* as the display takes them: the game's own, and the made one that goes
+                                    * before it; COMMON between uses */
+     int made;                     /* there is one */
+     LONG hold;                    /* refreshes of the display each picture stays, 0: shown as it comes */
++    LONG apart;                   /* with G-SYNC: nanoseconds each picture stays */
+     int steady;                   /* ... and the limiter has frames come just so */
+     u32 frame;                    /* the game's number for it (its flip) */
+     u64 finished;                 /* g.fence when both are drawn */
+@@ -69,6 +87,7 @@ typedef struct {
+     u32 triedFrame;               /* the last frame (g_ld_frames) it was asked to make one for */
+     u32 madeFrame;                /* ... and the last it made a usable one for */
+     u32 madeTarget;               /* the surface that frame's UI goes into */
++    ld_fg_reason alone;           /* why this frame has none, as far as is known */
+     u32 lastRun;                  /* the DLSS run it was last given */
+     u64 lastTime;                 /* ... when */
+     int lastHdr;                  /* ... and whether as an HDR picture */
+@@ -88,6 +107,9 @@ typedef struct {
+     volatile LONG failure;        /* what Present failed with */
+     volatile LONG hold;           /* refreshes of the display each picture stays */
+     volatile LONG holdElsewhere;  /* ... outside the loops the game limits (ld_fg_hold_of) */
++    volatile LONG apart;          /* the same two with G-SYNC, in nanoseconds */
++    volatile LONG apartElsewhere;
++    volatile LONG follows;        /* the display follows the pictures now: G-SYNC is at work */
+     volatile LONG refreshRate;    /* of the display, in thousandths of a Hz */
+ 
+     /* The showing thread's side. */
+@@ -106,13 +128,26 @@ typedef struct {
+     LONG paceHold;                /* -1: to start over */
+     LONG paceRate;
+     int paceFree;                 /* the last frame came at its own pace */
++    HANDLE timer;
++    rsx_free_pace free;           /* in place of `pace` while the display follows the pictures */
++    LONG freeApart;               /* 0: to start over */
++    double lookAt;                /* when to ask next whether it does */
++    u32 looksOther;               /* times in a row the answer was another than `follows` */
++    rsx_reflex_display display;
+ 
+     /* For the [framegen] log lines. */
+     volatile LONG statMade;
+     volatile LONG statAlone;
++    volatile LONG statReasons[LD_FG_REASONS];
+     volatile LONG statShownRate;  /* pictures a second, in tenths */
+     u32 statPictures;
+     u64 statSince;
++    UINT statSeen;                /* with G-SYNC: the last refresh of the display that is known, */
++    double statSeenAt;            /* ... when it was, */
++    u32 statGaps;                 /* ... of how many the time since the one before is known, */
++    u32 statUneven;               /* ... how many of those were more than 1 ms off, */
++    double statGapSum;            /* ... and their sum and the longest */
++    double statLongest;
+ } ld_fg_state;
+ 
+ static ld_fg_state g_ld_fg;
+@@ -335,6 +370,11 @@ static void ld_fg_make(u32 target)
+     const int whole = dlss->flow.resolved && !dlss->flow.restarts && !dlss->flow.blended && !dlss->flow.mixed;
+     const int hdrStretched = g_ld_hdr_frame_active && !ld_float_targets_active();
+     const int complete = InterlockedCompareExchange(&g_ld_pso_draws_skipped, 0, 0) == g_ld_skipped_at_present;
++    fg->alone = !ld_fg_hold_of(ld_fg_flip_limited(cellGcm_last_flip())) ? LD_FG_OWN_PACE
++                : !whole || g.dlss_plain                                ? LD_FG_PAGE
++                : dlss->resultPicture != g.dlss_picture                 ? LD_FG_NO_DEPTH
++                : !complete                                             ? LD_FG_UNFINISHED
++                                                                        : LD_FG_CUT;
+     if (!fg->feature || !ld_fg_hold_of(ld_fg_flip_limited(cellGcm_last_flip())) || !whole || !complete || g.dlss_plain ||
+         dlss->resultPicture != g.dlss_picture || !dlss->resultDepth || surface->fmt != fg->format ||
+         ld_surface_x(surface, surface->w) != fg->width || ld_surface_scaled(surface, surface->h) != fg->height)
+@@ -441,6 +481,7 @@ static void ld_fg_make(u32 target)
+ static void ld_fg_give_up(const char* why)
+ {
+     g_ld_fg.madeFrame = UINT32_MAX;
++    g_ld_fg.alone = LD_FG_UI_DEPTH;
+     static u32 logged = 0;
+     if (logged++ < 8u)
+     {
+@@ -448,21 +489,103 @@ static void ld_fg_give_up(const char* why)
+     }
+ }
+ 
++/* Whether a draw into surface `target` now is UI that also goes into the made
++ * picture. */
++static int ld_fg_draws_twice(u32 target)
++{
++    const ld_fg_state* fg = &g_ld_fg;
++    return fg->running && fg->madeFrame == g_ld_frames && fg->madeTarget == target;
++}
++
++/* Whether the current draw leaves something in the depth or stencil buffer. */
++static int ld_fg_leaves_depth(void)
++{
++    return ((rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u) && (rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u)) ||
++           (rsx_dsp_reg(&g.rsx, M_STENCIL_TEST_ENABLE) & 1u);
++}
++
++/* Right before a draw into surface `target`, with depth buffer `depthSlot` as
++ * the draw will find it. UI that leaves something in there would meet it when
++ * it is drawn the second time, so the made picture has a depth buffer of its
++ * own for that: a copy from before the first such draw. From then on the two
++ * stay the same by themselves, because what the UI leaves there has nothing to
++ * do with the colours it goes over. Whatever else changes the game's one clears
++ * again_same, and then the next such draw starts with a new copy. */
++static void ld_fg_before_draw(u32 target, u32 targetCount, u32 depthSlot)
++{
++    if (!depthSlot || !ld_fg_leaves_depth())
++    {
++        return;
++    }
++    zdepth_t* depth = &g.zdepths[depthSlot - 1u];
++    if (!ld_fg_draws_twice(target) || targetCount != 1u)
++    {
++        depth->again_same = 0;
++        return;
++    }
++    if (depth->again_same)
++    {
++        return;
++    }
++    if (!depth->again)
++    {
++        D3D12_HEAP_PROPERTIES heap;
++        memset(&heap, 0, sizeof(heap));
++        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
++        D3D12_RESOURCE_DESC description;
++        depth->tex->lpVtbl->GetDesc(depth->tex, &description);
++        D3D12_CLEAR_VALUE clear;
++        memset(&clear, 0, sizeof(clear));
++        clear.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
++        clear.DepthStencil.Depth = 1.0f;
++        if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &heap, D3D12_HEAP_FLAG_NONE, &description,
++                                                          D3D12_RESOURCE_STATE_DEPTH_WRITE, &clear, &IID_ID3D12Resource,
++                                                          (void**)&depth->again)))
++        {
++            depth->again = NULL;
++            return;
++        }
++        depth->again->lpVtbl->SetName(depth->again, L"framegen depth for the UI");
++        D3D12_DEPTH_STENCIL_VIEW_DESC view;
++        memset(&view, 0, sizeof(view));
++        view.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
++        view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
++        g.dev->lpVtbl->CreateDepthStencilView(g.dev, depth->again, &view, dsv_handle(DSV_AGAIN_BASE + depthSlot - 1u));
++    }
++    D3D12_RESOURCE_BARRIER barriers[2];
++    ld_dlss_barrier(&barriers[0], depth->tex, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    ld_dlss_barrier(&barriers[1], depth->again, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_DEST);
++    g.list->lpVtbl->ResourceBarrier(g.list, 2, barriers);
++    g.list->lpVtbl->CopyResource(g.list, depth->again, depth->tex);
++    ld_dlss_barrier(&barriers[0], depth->tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
++    ld_dlss_barrier(&barriers[1], depth->again, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_DEPTH_WRITE);
++    g.list->lpVtbl->ResourceBarrier(g.list, 2, barriers);
++    depth->again_same = 1;
++}
++
+ /* Right after a draw into surface `target`, with all of its state still set:
+  * when it is the game's UI, the same into the made picture. */
+-static void ld_fg_draw_again(u32 target, u32 targetCount, const D3D12_CPU_DESCRIPTOR_HANDLE* depthStencil, int indexed,
+-                             u32 vertexCount)
++static void ld_fg_draw_again(u32 target, u32 targetCount, u32 depthSlot, const D3D12_CPU_DESCRIPTOR_HANDLE* depthStencil,
++                             int indexed, u32 vertexCount)
+ {
+-    ld_fg_state* fg = &g_ld_fg;
+-    if (!fg->running || fg->madeFrame != g_ld_frames || fg->madeTarget != target)
++    if (!ld_fg_draws_twice(target))
+     {
+         return;
+     }
+-    const int leavesDepth = (rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u) && (rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u);
+-    if (leavesDepth || (rsx_dsp_reg(&g.rsx, M_STENCIL_TEST_ENABLE) & 1u) || targetCount != 1u)
++    D3D12_CPU_DESCRIPTOR_HANDLE second;
++    if (depthStencil && ld_fg_leaves_depth())
++    {
++        if (!depthSlot || !g.zdepths[depthSlot - 1u].again_same)
++        {
++            ld_fg_give_up("there is no second depth buffer for its UI");
++            return;
++        }
++        second = dsv_handle(DSV_AGAIN_BASE + depthSlot - 1u);
++        depthStencil = &second;
++    }
++    if (targetCount != 1u)
+     {
+-        /* The second time it would meet what the first one left there. */
+-        ld_fg_give_up("its UI uses the depth or stencil buffer");
++        ld_fg_give_up("its UI is drawn into several buffers at once");
+         return;
+     }
+     const D3D12_CPU_DESCRIPTOR_HANDLE made = rtv_handle(RTV_FG_MADE);
+@@ -484,6 +607,7 @@ static void ld_fg_overwritten(u32 target)
+     if (g_ld_fg.running && g_ld_fg.madeFrame == g_ld_frames && g_ld_fg.madeTarget == target)
+     {
+         g_ld_fg.madeFrame = UINT32_MAX;
++        g_ld_fg.alone = LD_FG_OVERWRITTEN;
+     }
+ }
+ 
+@@ -518,20 +642,42 @@ static void ld_fg_wait_fence(ID3D12Fence* fence, u64 value)
+     }
+ }
+ 
++/* Until `time` (ld_fg_now). A timer wakes up to half a millisecond late, so the
++ * last bit is spent awake. */
++static void ld_fg_wait_until(double time)
++{
++    const double asleep = time - ld_fg_now() - 0.0008;
++    if (asleep > 0.0002 && g_ld_fg.timer)
++    {
++        LARGE_INTEGER due;
++        due.QuadPart = -(LONGLONG)(asleep * 1.0e7);
++        if (SetWaitableTimer(g_ld_fg.timer, &due, 0, NULL, NULL, FALSE))
++        {
++            WaitForSingleObject(g_ld_fg.timer, 200);
++        }
++    }
++    while (ld_fg_now() < time)
++    {
++        YieldProcessor();
++    }
++}
++
+ /* Tells Reflex how far apart frames may start: no limit for the ones that come
+  * at their own pace. They do not wait for it at their start, and it would hold
+  * them in Present instead. */
+ static void ld_fg_set_limit(void)
+ {
+     const ld_fg_state* fg = &g_ld_fg;
+-    rsx_reflex_set(1, fg->paceFree ? 0u : (u32)(rsx_pace_interval(&fg->pace) * 1.0e6 + 0.5));
++    const double apart = fg->follows ? 2.0 * fg->free.apart : rsx_pace_interval(&fg->pace);
++    rsx_reflex_set(1, fg->paceFree ? 0u : (u32)(apart * 1.0e6 + 0.5));
+ }
+ 
+ /* Copies one picture to the screen. `interval`: how many refreshes after the
+- * one before, 0 for as soon as possible; `first`: it is the first of a frame
+- * of the game; `flip` and `ahead`, for the [delay] line: that frame's number,
+- * and how many refreshes before the frame itself this one goes up. */
+-static void ld_fg_show(ID3D12Resource* picture, u32 interval, int first, u32 flip, u32 ahead)
++ * one before, 0 for as soon as possible; `time`: exactly then instead, if it is
++ * not 0; `first`: it is the first of a frame of the game; `flip` and `ahead`,
++ * for the [delay] line: that frame's number, and how many seconds before the
++ * frame itself this one goes up. */
++static void ld_fg_show(ID3D12Resource* picture, u32 interval, double time, int first, u32 flip, double ahead)
+ {
+     ld_fg_state* fg = &g_ld_fg;
+     WaitForSingleObject(fg->latency, 1000);
+@@ -554,6 +700,12 @@ static void ld_fg_show(ID3D12Resource* picture, u32 interval, int first, u32 fli
+         fg->queue->lpVtbl->ExecuteCommandLists(fg->queue, 1, lists);
+         fg->allocatorFence[listIndex] = ++fg->fenceValue;
+         fg->queue->lpVtbl->Signal(fg->queue, fg->fence, fg->fenceValue);
++        if (time > 0.0)
++        {
++            /* The copy first: it may have to wait for what the renderer draws. */
++            ld_fg_wait_fence(fg->fence, fg->fenceValue);
++            ld_fg_wait_until(time);
++        }
+         const double presentedAt = ld_fg_now();
+         result = g.swap->lpVtbl->Present(g.swap, interval ? interval : 1u, 0);
+         UINT number = 0;
+@@ -572,15 +724,101 @@ static void ld_fg_show(ID3D12Resource* picture, u32 interval, int first, u32 fli
+         return;
+     }
+     fg->statPictures++;
+-    ld_note_delay(flip, (double)ahead * fg->pace.refresh);
++    ld_note_delay(flip, ahead);
+     DXGI_FRAME_STATISTICS statistics;
+-    if (SUCCEEDED(g.swap->lpVtbl->GetFrameStatistics(g.swap, &statistics)) &&
+-        rsx_pace_seen(&fg->pace, statistics.PresentCount, statistics.PresentRefreshCount, statistics.SyncRefreshCount,
+-                      ld_fg_seconds(statistics.SyncQPCTime.QuadPart)) &&
+-        !fg->paceFree)
++    if (FAILED(g.swap->lpVtbl->GetFrameStatistics(g.swap, &statistics)))
++    {
++        return;
++    }
++    const double wentUp = ld_fg_seconds(statistics.SyncQPCTime.QuadPart);
++    if (time <= 0.0)
++    {
++        if (rsx_pace_seen(&fg->pace, statistics.PresentCount, statistics.PresentRefreshCount, statistics.SyncRefreshCount,
++                          wentUp) &&
++            !fg->paceFree)
++        {
++            ld_fg_set_limit();
++        }
++        fg->statSeen = 0;
++    }
++    else if (statistics.SyncRefreshCount != fg->statSeen)
+     {
++        /* The refreshes themselves: which picture went up with which of them
++         * is not to be relied on with G-SYNC (ld_note_delay). There is one for
++         * every picture. */
++        if (fg->statSeen && statistics.SyncRefreshCount == fg->statSeen + 1u)
++        {
++            const double gap = wentUp - fg->statSeenAt;
++            const double even = 0.5 * fg->free.step;
++            fg->statGaps++;
++            fg->statGapSum += gap;
++            fg->statUneven += gap > even + 0.001 || gap < even - 0.001;
++            fg->statLongest = gap > fg->statLongest ? gap : fg->statLongest;
++        }
++        fg->statSeen = statistics.SyncRefreshCount;
++        fg->statSeenAt = wentUp;
++    }
++}
++
++/* A few times a second: whether the display follows the pictures now. It does
++ * with G-SYNC on, for a window that is in front and goes straight to the
++ * screen, so that comes and goes. Two answers in a row count. */
++static void ld_fg_look_at_display(void)
++{
++    ld_fg_state* fg = &g_ld_fg;
++    const double now = ld_fg_now();
++    if (now < fg->lookAt)
++    {
++        return;
++    }
++    fg->lookAt = now + 0.2;
++    static int forced = -2;
++    if (forced == -2)
++    {
++        const char* text = getenv("LD_FRAMEGEN_VRR");    /* a test: 1 or 0, whatever the driver says */
++        forced = text && *text ? atoi(text) : -1;
++    }
++    rsx_reflex_look(&fg->display);
++    const LONG follows = forced >= 0 ? forced != 0 : fg->display.variableRefresh != 0;
++    if (follows == fg->follows)
++    {
++        fg->looksOther = 0;
++    }
++    else if (++fg->looksOther >= 2u)
++    {
++        InterlockedExchange(&fg->follows, follows);
++        fg->looksOther = 0;
++        fg->freeApart = 0;                /* both ways of timing start over */
++        fg->paceHold = -1;
++    }
++}
++
++/* Shows a frame, finished by now, while the display follows the pictures. */
++static void ld_fg_show_free(const ld_fg_slot* slot)
++{
++    ld_fg_state* fg = &g_ld_fg;
++    if (slot->apart != fg->freeApart)
++    {
++        const LONG rate = InterlockedCompareExchange(&fg->refreshRate, 0, 0);
++        rsx_free_begin(&fg->free, 1000.0 / (double)rate, 1.0e-9 * (double)slot->apart);
++        fg->freeApart = slot->apart;
++        fg->paceFree = -1;                /* the limit is another one */
++    }
++    if (fg->paceFree != !slot->steady)
++    {
++        fg->paceFree = !slot->steady;
+         ld_fg_set_limit();
+     }
++    const ld_fg_slot* next = &fg->slots[(fg->showing + 1u) % LD_FG_SLOTS];
++    const int behind = InterlockedCompareExchange(&fg->waiting, 0, 0) > 1 &&
++                       g.fence->lpVtbl->GetCompletedValue(g.fence) >= next->finished;
++    double madeAt = 0.0;
++    const double ownAt = rsx_free_next(&fg->free, ld_fg_now(), slot->made, behind, &madeAt);
++    if (madeAt > 0.0)
++    {
++        ld_fg_show(slot->pictures[1], 1u, madeAt, 1, slot->frame, ownAt - madeAt);
++    }
++    ld_fg_show(slot->pictures[0], 1u, ownAt, madeAt <= 0.0, slot->frame, 0.0);
+ }
+ 
+ static void ld_fg_log(void)
+@@ -598,14 +836,43 @@ static void ld_fg_log(void)
+     {
+         rsx_reflex_report report;
+         const int measured = rsx_reflex_measure(&report);
++        char evenness[200];
++        if (fg->follows)
++        {
++            snprintf(evenness, sizeof(evenness),
++                     "G-SYNC, refreshes %.2f ms apart (%.2f at most), %u of %u more than 1 ms off",
++                     fg->statGaps ? 1000.0 * fg->statGapSum / (double)fg->statGaps : 0.0, 1000.0 * fg->statLongest,
++                     fg->statUneven, fg->statGaps);
++        }
++        else
++        {
++            snprintf(evenness, sizeof(evenness),
++                     "%u of %u refreshes repeated a picture; they wait %.1f ms for the screen (%.1f was too late), display "
++                     "%.3f Hz",
++                     fg->pace.repeated, fg->pace.shown, 1000.0 * fg->pace.waited, 1000.0 * fg->pace.tooLate,
++                     fg->pace.refresh > 0.0 ? 1.0 / fg->pace.refresh : 0.0);
++        }
++        fg->statGaps = 0;
++        fg->statUneven = 0;
++        fg->statGapSum = 0.0;
++        fg->statLongest = 0.0;
++        char reasons[160] = "";
++        int length = 0;
++        for (u32 reason = 0; reason < LD_FG_REASONS; reason++)
++        {
++            const LONG count = InterlockedExchange(&fg->statReasons[reason], 0);
++            if (count)
++            {
++                length += snprintf(reasons + length, sizeof(reasons) - (size_t)length, "%s%s %ld", length ? ", " : " (",
++                                   k_ld_fg_reasons[reason], (long)count);
++            }
++        }
+         fprintf(stderr,
+-                "[framegen] %.1f pictures a second; %ld frames with a made one, %ld alone; %u of %u refreshes repeated a "
+-                "picture; they wait %.1f ms for the screen (%.1f was too late), display %.3f Hz; Reflex %s%s%s",
++                "[framegen] %.1f pictures a second; %ld frames with a made one, %ld alone%s%s; %s; Reflex %s%s%s",
+                 (double)fg->statPictures / seconds, (long)InterlockedExchange(&fg->statMade, 0),
+-                (long)InterlockedExchange(&fg->statAlone, 0), fg->pace.repeated, fg->pace.shown,
+-                1000.0 * fg->pace.waited, 1000.0 * fg->pace.tooLate, fg->pace.refresh > 0.0 ? 1.0 / fg->pace.refresh : 0.0,
+-                report.on ? "on" : "off", report.directFlip ? ", direct flip" : "",
+-                report.variableRefresh ? ", variable refresh" : "");
++                (long)InterlockedExchange(&fg->statAlone, 0), reasons, length ? ")" : "", evenness,
++                fg->display.on ? "on" : "off", fg->display.directFlip ? ", direct flip" : "",
++                fg->display.variableRefresh ? ", variable refresh" : "");
+         if (measured)
+         {
+             fprintf(stderr, "; from a frame's start to its picture %.1f ms, card busy %.1f ms",
+@@ -634,7 +901,9 @@ static DWORD WINAPI ld_fg_show_thread(LPVOID unused)
+         const LONG rate = InterlockedCompareExchange(&fg->refreshRate, 0, 0);
+         ld_fg_slot* slot = &fg->slots[fg->showing];
+         const LONG hold = slot->hold;
+-        const int again = hold && (hold != fg->paceHold || rate != fg->paceRate);
++        ld_fg_look_at_display();
++        const int free = fg->follows && hold && slot->apart;
++        const int again = !free && hold && (hold != fg->paceHold || rate != fg->paceRate);
+         if (again)
+         {
+             /* How early pictures have to come is the display's affair: with
+@@ -647,7 +916,7 @@ static DWORD WINAPI ld_fg_show_thread(LPVOID unused)
+             fg->paceHold = hold;
+             fg->paceRate = rate;
+         }
+-        if (again || fg->paceFree != !slot->steady)
++        if (!free && (again || fg->paceFree != !slot->steady))
+         {
+             fg->paceFree = !slot->steady;
+             ld_fg_set_limit();
+@@ -659,19 +928,23 @@ static DWORD WINAPI ld_fg_show_thread(LPVOID unused)
+         const int passed = !hold && InterlockedCompareExchange(&fg->waiting, 0, 0) > 1;
+         if (!passed && !InterlockedCompareExchange(&fg->failure, 0, 0))
+         {
+-            if (slot->made && hold)
++            if (free)
++            {
++                ld_fg_show_free(slot);
++            }
++            else if (slot->made && hold)
+             {
+-                ld_fg_show(slot->pictures[1], (u32)hold, 1, slot->frame, (u32)hold);
+-                ld_fg_show(slot->pictures[0], (u32)hold, 0, slot->frame, 0);
++                ld_fg_show(slot->pictures[1], (u32)hold, 0.0, 1, slot->frame, (double)hold * fg->pace.refresh);
++                ld_fg_show(slot->pictures[0], (u32)hold, 0.0, 0, slot->frame, 0.0);
+             }
+             else if (!slot->steady || hold <= 2)
+             {
+-                ld_fg_show(slot->pictures[0], slot->steady ? 2u * (u32)hold : 0u, 1, slot->frame, 0);
++                ld_fg_show(slot->pictures[0], slot->steady ? 2u * (u32)hold : 0u, 0.0, 1, slot->frame, 0.0);
+             }
+             else
+             {
+-                ld_fg_show(slot->pictures[0], (u32)hold, 1, slot->frame, 0);   /* an interval is 4 at most */
+-                ld_fg_show(slot->pictures[0], (u32)hold, 0, 0, 0);
++                ld_fg_show(slot->pictures[0], (u32)hold, 0.0, 1, slot->frame, 0.0);   /* an interval is 4 at most */
++                ld_fg_show(slot->pictures[0], (u32)hold, 0.0, 0, 0, 0.0);
+             }
+         }
+         slot->taken = fg->fenceValue;
+@@ -716,6 +989,7 @@ static void ld_fg_idle(void)
+     }
+     ld_fg_wait_waiting(0);
+     fg->paceHold = -1;
++    fg->freeApart = 0;
+     fg->settleIn = 0;
+     if (InterlockedCompareExchange(&fg->stop, 0, 0))
+     {
+@@ -817,11 +1091,18 @@ static void ld_fg_hand_over(int made)
+     const u32 frame = cellGcm_last_flip();
+     ld_fg_slot* slot = &fg->slots[fg->filling];
+     slot->made = made;
+-    slot->hold = ld_fg_hold_of(ld_fg_flip_limited(frame));
++    const int limited = ld_fg_flip_limited(frame);
++    slot->hold = ld_fg_hold_of(limited);
++    slot->apart = InterlockedCompareExchange(limited ? &fg->apart : &fg->apartElsewhere, 0, 0);
+     slot->steady = slot->hold != 0 && rsx_live_draw_frame_paced();
+     slot->frame = frame;
+     slot->finished = g.fence_value;
+     InterlockedIncrement(made ? &fg->statMade : &fg->statAlone);
++    if (!made)
++    {
++        InterlockedIncrement(&fg->statReasons[fg->alone]);
++    }
++    fg->alone = LD_FG_NO_SCENE;
+     rsx_reflex_mark(frame, RSX_REFLEX_DRAW_END);
+     rsx_reflex_mark(frame, RSX_REFLEX_PRESENT_START);
+     fg->filling = (fg->filling + 1u) % LD_FG_SLOTS;
+@@ -982,8 +1263,14 @@ static LONG ld_fg_settle_pace(void)
+     InterlockedExchange(&fg->refreshRate, thousandths);
+     InterlockedExchange(&fg->hold, hold);
+     InterlockedExchange(&fg->holdElsewhere, wanted > 0 && wanted < 60 ? ld_fg_hold_for(rate, 60) : hold);
+-    snprintf(fg->status, sizeof(fg->status), "%.0f frames a second shown as %.0f", rate / (double)(2 * hold),
+-             rate / (double)hold);
++    const double apart = rsx_free_apart(1.0 / rate, (int32_t)wanted);
++    InterlockedExchange(&fg->apart, (LONG)(1.0e9 * apart + 0.5));
++    InterlockedExchange(&fg->apartElsewhere,
++                        (LONG)(1.0e9 * (wanted > 0 && wanted < 60 ? rsx_free_apart(1.0 / rate, 60) : apart) + 0.5));
++    const int follows = InterlockedCompareExchange(&fg->follows, 0, 0) != 0;
++    const double shown = follows ? 1.0 / apart : rate / (double)hold;
++    snprintf(fg->status, sizeof(fg->status), "%.0f frames a second shown as %.0f%s", 0.5 * shown, shown,
++             follows ? " (G-SYNC)" : "");
+     return hold;
+ }
+ 
+@@ -999,6 +1286,13 @@ static void ld_fg_release_pictures(void)
+         ld_dlss_release(*objects[index]);
+         *objects[index] = NULL;
+     }
++    for (u32 depthIndex = 0; depthIndex < g.n_zdepths; depthIndex++)
++    {
++        zdepth_t* depth = &g.zdepths[depthIndex];
++        ld_dlss_release(depth->again);
++        depth->again = NULL;
++        depth->again_same = 0;
++    }
+ }
+ 
+ static int ld_fg_make_pictures(void)
+@@ -1062,6 +1356,9 @@ static int ld_fg_make_queue(void)
+     }
+     fg->fenceEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+     fg->returned = CreateEventW(NULL, FALSE, FALSE, NULL);
++    /* One that is a millisecond late at times is better than none (before Windows 10 1803). */
++    fg->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
++    fg->timer = fg->timer ? fg->timer : CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+     fg->handed = CreateSemaphoreW(NULL, 0, LD_FG_SLOTS + 1, NULL);
+     return made && fg->fenceEvent && fg->returned && fg->handed;
+ }
+@@ -1082,8 +1379,8 @@ static void ld_fg_release_queue(void)
+     fg->fence = NULL;
+     fg->queue = NULL;
+     fg->fenceValue = 0;
+-    HANDLE* const handles[5] = {&fg->fenceEvent, &fg->returned, &fg->handed, &fg->latency, &fg->thread};
+-    for (u32 index = 0; index < 5; index++)
++    HANDLE* const handles[6] = {&fg->fenceEvent, &fg->returned, &fg->handed, &fg->latency, &fg->thread, &fg->timer};
++    for (u32 index = 0; index < 6; index++)
+     {
+         if (*handles[index])
+         {
+@@ -1192,6 +1489,11 @@ static void ld_fg_start(void)
+         fg->presents = 0;
+         fg->paceHold = -1;
+         fg->paceFree = 0;
++        fg->freeApart = 0;
++        fg->follows = 0;
++        fg->lookAt = 0.0;
++        fg->looksOther = 0;
++        fg->statSeen = 0;
+         fg->statPictures = 0;
+         fg->statSince = gcm_perf_now_ns();
+         fg->drawing = 1;                  /* this frame's first draw is past */
+diff --git a/libs/video/rsx_reflex.cpp b/libs/video/rsx_reflex.cpp
+--- a/libs/video/rsx_reflex.cpp
++++ b/libs/video/rsx_reflex.cpp
+@@ -205,6 +205,22 @@ extern "C" void rsx_reflex_mark(uint64_t frame, rsx_reflex_marker marker)
+     noteFailure("a mark", setLatencyMarker(device, &mark));
+ }
+ 
++extern "C" int rsx_reflex_look(rsx_reflex_display* display)
++{
++    std::memset(display, 0, sizeof(*display));
++    ID3D12Device* const device = activeDevice.load();
++    SleepStatus status = {};
++    status.version = versionOf<SleepStatus>(1);
++    if (!device || getSleepStatus(device, &status) != kOk)
++    {
++        return 0;
++    }
++    display->on = status.lowLatencyMode;
++    display->variableRefresh = status.fullscreenVrr;
++    display->directFlip = status.fullscreenIndependentFlip;
++    return 1;
++}
++
+ extern "C" int rsx_reflex_measure(rsx_reflex_report* report)
+ {
+     std::memset(report, 0, sizeof(*report));
+@@ -213,14 +229,6 @@ extern "C" int rsx_reflex_measure(rsx_reflex_report* report)
+     {
+         return 0;
+     }
+-    SleepStatus status = {};
+-    status.version = versionOf<SleepStatus>(1);
+-    if (getSleepStatus(device, &status) == kOk)
+-    {
+-        report->on = status.lowLatencyMode;
+-        report->variableRefresh = status.fullscreenVrr;
+-        report->directFlip = status.fullscreenIndependentFlip;
+-    }
+     static LatencyResult result;            /* 14 KB; one thread asks */
+     std::memset(&result, 0, sizeof(result));
+     result.version = versionOf<LatencyResult>(1);
+@@ -259,6 +267,7 @@ extern "C" void rsx_reflex_stop(void) {}
+ extern "C" void rsx_reflex_set(int, uint32_t) {}
+ extern "C" void rsx_reflex_sleep(void) {}
+ extern "C" void rsx_reflex_mark(uint64_t, rsx_reflex_marker) {}
++extern "C" int rsx_reflex_look(rsx_reflex_display*) { return 0; }
+ extern "C" int rsx_reflex_measure(rsx_reflex_report*) { return 0; }
+ 
+ #endif
+diff --git a/libs/video/rsx_reflex.h b/libs/video/rsx_reflex.h
+--- a/libs/video/rsx_reflex.h
++++ b/libs/video/rsx_reflex.h
+@@ -43,6 +43,16 @@ void rsx_reflex_sleep(void);
+ /* `frame` counts up by one from frame to frame. Any thread. */
+ void rsx_reflex_mark(uint64_t frame, rsx_reflex_marker marker);
+ 
++/* How the display shows the frames now. Cheap enough to ask a few times a
++ * second. Returns 0 when the driver does not say. */
++typedef struct rsx_reflex_display
++{
++    int on;                /* the driver has low latency mode on */
++    int variableRefresh;   /* it follows the frames (G-SYNC); only while the window is in front */
++    int directFlip;        /* Windows hands the frames straight to it */
++} rsx_reflex_display;
++int rsx_reflex_look(rsx_reflex_display* display);
++
+ /* What the driver measured over the last frames, in milliseconds on average:
+  * from the game's start of a frame to its picture finished on the card, and
+  * between two of them. 0 when it has nothing yet. */
+@@ -51,9 +61,6 @@ typedef struct rsx_reflex_report
+     float startToFinished;
+     float betweenFrames;
+     float cardBusy;
+-    int on;                /* the driver has low latency mode on */
+-    int variableRefresh;   /* the display follows the frames (G-SYNC) */
+-    int directFlip;        /* Windows hands the frames straight to the display */
+ } rsx_reflex_report;
+ int rsx_reflex_measure(rsx_reflex_report* report);
+ 

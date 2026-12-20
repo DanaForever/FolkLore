@@ -2702,6 +2702,58 @@ What 0006 fixes in ps3recomp to make that run:
     The first picture after a cut is 1.3 steps of 255 off the settled one, with
     super resolution 0.3.
     LD_RR=0/1 overrides the setting.
+154. The list of saves (patches/0126; engine_save_dialog.cpp, and savedata_list
+    and savedata_host_choice in cellSaveData.c). A PS3 game does not show its
+    saves: cellSaveDataListLoad2 and ListSave2 hand the console the
+    directories, its list callback answers which of them to show, with an entry
+    for a new one and where the cursor goes, and the console's own screen does
+    the rest. The port had none and took the first (entry 109: the slot chosen
+    in the launcher). Now it has one, arranged like the console's:
+    cellSaveData_set_host_list gives the runtime two calls, one that returns
+    the entry the player chose (or that they went back: the title gets
+    CELL_SAVEDATA_RET_CANCEL) and one that hears how it went. save_list = 1;
+    with 0 the slot way of entry 109 is as it was (PS3_SAVEDATA_SELECT set,
+    nobody asked).
+    What Folklore does: "List Load" and "List Save" are threads of its own, and
+    it goes on drawing 60 times a second while they wait. It lists what it is
+    given, the cursor on the first, and asks for the newest first. When saving,
+    "New data" stands at the top, with the first free number and no picture, as
+    long as there are fewer than 99 saves. While loading it draws black, and
+    while saving it turns its own picture down to a fifth, for the list to
+    stand on. Going back leads to the title, or on from the diary. After a load
+    that failed it asks "Load Folklore save data?" in a message box, which is
+    answered yes by itself (cellMsgDialog), and the list comes again.
+    For the list the runtime sorts the directories as the title asks, and
+    leaves out those without a PARAM.SFO; without a host they come by name as
+    before, for the automatic choice takes the first. A save is as old as its
+    newest file other than PARAM.SFO: Import and Duplicate write the new name
+    into that. Where the saves are, the runtime says (saveRoot): run.ps1 starts
+    the game in the project folder, whatever the data folder is.
+    Two threads. The game's waits in pickSave and meanwhile reads the pictures
+    the screen asks for (ICON0.PNG, and PIC1.PNG behind the list when loading)
+    and deletes; the present thread draws, through the overlay of the engine
+    menu, and reads the controller. Nothing is loaded, overwritten or deleted
+    without a question, and Yes does not count before the question can be read,
+    nor while another window is in front (the controller reaches the game there
+    too). Keys pressed with Alt do not count at all (Alt+Enter). A new save
+    goes to the first free number when somebody has put one in its place
+    meanwhile; restoring a snapshot waits until the list is closed. The game
+    sees the controller again once the button that closed the screen is up. If
+    no frame is drawn for ten seconds after it opened, it goes back instead of
+    waiting for ever.
+    Pictures (engine_overlay_pictures.cpp) are textures of their own beside
+    ImGui's letters, made in the frame's command list and let go four frames
+    after they were last drawn. The letters are Segoe UI, made for the size of
+    the window, and made again when it changes (12 ms): the game starts in a
+    small window, and with the performance display on they used to be made
+    there.
+    Checked: 36 saves with broken, missing and odd pictures, long and accented
+    names, an empty folder; none at all; saves cut short or without their data;
+    new, overwrite, delete, "No", going back; changes of the window's size and
+    of fullscreen while it is open; the engine menu over it; 21:9 and 32:9; HDR
+    and frame generation on and off; the debug layer with GPU-based validation;
+    opened and closed 18 times with 40 saves: no errors, no more memory.
+    libs/system/tests/test_savedata_list.c tests the runtime's part.
 
 `run.ps1 -Libsre` runs on Sony's libsre instead, for comparison (entry 62). Locally (stand-in
 data), HLE crashes in `sgx-audio-thr` within 25 s; the real libsre runs on to

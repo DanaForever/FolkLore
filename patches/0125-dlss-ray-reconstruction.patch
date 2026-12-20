@@ -1,0 +1,1896 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -263,6 +263,7 @@
+     rtgi_shader(reduce "${RTGI_THEIRS}/ReductionCS.hlsl" DDGIReductionCS ${RTGI_REDUCE})
+     rtgi_shader(reduce_more "${RTGI_THEIRS}/ReductionCS.hlsl" DDGIExtraReductionCS ${RTGI_REDUCE})
+     rtgi_shader(trace "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_trace.hlsl" main)
++    rtgi_shader(cells "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_cells.hlsl" main)
+     rtgi_shader(light "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_light.hlsl" main)
+     rtgi_shader(occlude "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_occlude.hlsl" main)
+     set(RTGI_SOURCES "${RTXGI_DIR}/src/Math.cpp" "${RTXGI_DIR}/src/ddgi/DDGIVolume.cpp"
+diff --git a/libs/video/rsx_dlss.cpp b/libs/video/rsx_dlss.cpp
+--- a/libs/video/rsx_dlss.cpp
++++ b/libs/video/rsx_dlss.cpp
+@@ -12,6 +12,7 @@
+ #include <nvsdk_ngx_helpers.h>
+ #include <nvsdk_ngx_helpers_d3d.h>
+ #include <nvsdk_ngx_params.h>
++#include <nvsdk_ngx_helpers_dlssd_d3d.h>
+ #include <nvsdk_ngx_helpers_dlssg_d3d.h>
+ 
+ namespace
+@@ -22,8 +23,9 @@
+     ID3D12Device* device = nullptr;
+     NVSDK_NGX_Parameter* parameters = nullptr;
+     NVSDK_NGX_Handle* feature = nullptr;
+-    /* Frame generation keeps parameters of its own, as NVIDIA advises: a map
+-     * holds on to whatever the last feature put in it. */
++    /* Ray Reconstruction and frame generation keep parameters of their own, as
++     * NVIDIA advises: a map holds on to whatever the last feature put in it. */
++    NVSDK_NGX_Parameter* reconstructParameters = nullptr;   /* there are some: `feature` is Ray Reconstruction */
+     NVSDK_NGX_Parameter* betweenParameters = nullptr;
+     NVSDK_NGX_Handle* betweenFeature = nullptr;
+     NVSDK_NGX_Dimensions betweenRenderSize = {};
+@@ -48,6 +50,20 @@
+         case RSX_DLSS_PERFORMANCE: return NVSDK_NGX_PerfQuality_Value_MaxPerf;
+         case RSX_DLSS_ULTRA_PERFORMANCE: return NVSDK_NGX_PerfQuality_Value_UltraPerformance;
+         default: return NVSDK_NGX_PerfQuality_Value_MaxQuality;
++        }
++    }
++
++    void releaseFeature()
++    {
++        if (feature)
++        {
++            NVSDK_NGX_D3D12_ReleaseFeature(feature);
++            feature = nullptr;
++        }
++        if (reconstructParameters)
++        {
++            NVSDK_NGX_D3D12_DestroyParameters(reconstructParameters);
++            reconstructParameters = nullptr;
+         }
+     }
+ 
+@@ -134,32 +150,79 @@
+     return 1;
+ }
+ 
++extern "C" int rsx_dlss_reconstruct_available(char* reason, uint32_t reasonSize)
++{
++    if (!started)
++    {
++        if (reason && reasonSize)
++        {
++            std::snprintf(reason, reasonSize, "DLSS is not running");
++        }
++        return 0;
++    }
++    int available = 0;
++    parameters->Get(NVSDK_NGX_Parameter_SuperSamplingDenoising_Available, &available);
++    if (available)
++    {
++        return 1;
++    }
++    int needsDriver = 0;
++    int initResult = 0;
++    parameters->Get(NVSDK_NGX_Parameter_SuperSamplingDenoising_NeedsUpdatedDriver, &needsDriver);
++    parameters->Get(NVSDK_NGX_Parameter_SuperSamplingDenoising_FeatureInitResult, &initResult);
++    explain(reason, reasonSize,
++            needsDriver ? "a newer NVIDIA driver is needed"
++                        : "nvngx_dlssd.dll is not beside the game, or this card cannot run it",
++            (NVSDK_NGX_Result)initResult);
++    return 0;
++}
++
+ extern "C" int rsx_dlss_create(ID3D12GraphicsCommandList* list, rsx_dlss_mode mode, uint32_t renderWidth,
+-                               uint32_t renderHeight, uint32_t outputWidth, uint32_t outputHeight, int hdr)
++                               uint32_t renderHeight, uint32_t outputWidth, uint32_t outputHeight, int hdr,
++                               int reconstruct)
+ {
+     if (!started)
+     {
+         return 0;
+     }
+-    if (feature)
+-    {
+-        NVSDK_NGX_D3D12_ReleaseFeature(feature);
++    releaseFeature();
++    NVSDK_NGX_Result result;
++    if (reconstruct)
++    {
++        result = NVSDK_NGX_D3D12_AllocateParameters(&reconstructParameters);
++        if (NVSDK_NGX_SUCCEED(result))
++        {
++            NVSDK_NGX_DLSSD_Create_Params create = {};
++            create.InDenoiseMode = NVSDK_NGX_DLSS_Denoise_Mode_DLUnified;
++            create.InRoughnessMode = NVSDK_NGX_DLSS_Roughness_Mode_Packed;
++            create.InUseHWDepth = NVSDK_NGX_DLSS_Depth_Type_HW;
++            create.InWidth = renderWidth;
++            create.InHeight = renderHeight;
++            create.InTargetWidth = outputWidth;
++            create.InTargetHeight = outputHeight;
++            create.InPerfQualityValue = qualityOf(mode);
++            create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
++            result = NGX_D3D12_CREATE_DLSSD_EXT(list, 1, 1, &feature, reconstructParameters, &create);
++        }
++    }
++    else
++    {
++        NVSDK_NGX_DLSS_Create_Params create = {};
++        create.Feature.InWidth = renderWidth;
++        create.Feature.InHeight = renderHeight;
++        create.Feature.InTargetWidth = outputWidth;
++        create.Feature.InTargetHeight = outputHeight;
++        create.Feature.InPerfQualityValue = qualityOf(mode);
++        create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure |
++                                      (hdr ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR : 0);
++        result = NGX_D3D12_CREATE_DLSS_EXT(list, 1, 1, &feature, parameters, &create);
++    }
++    if (NVSDK_NGX_FAILED(result))
++    {
++        std::fprintf(stderr, "[dlss] %s%ux%u -> %ux%u failed (NGX 0x%08X)\n", reconstruct ? "Ray Reconstruction " : "",
++                     renderWidth, renderHeight, outputWidth, outputHeight, (unsigned)result);
+         feature = nullptr;
+-    }
+-    NVSDK_NGX_DLSS_Create_Params create = {};
+-    create.Feature.InWidth = renderWidth;
+-    create.Feature.InHeight = renderHeight;
+-    create.Feature.InTargetWidth = outputWidth;
+-    create.Feature.InTargetHeight = outputHeight;
+-    create.Feature.InPerfQualityValue = qualityOf(mode);
+-    create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure |
+-                                  (hdr ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR : 0);
+-    const NVSDK_NGX_Result result = NGX_D3D12_CREATE_DLSS_EXT(list, 1, 1, &feature, parameters, &create);
+-    if (NVSDK_NGX_FAILED(result))
+-    {
+-        std::fprintf(stderr, "[dlss] %ux%u -> %ux%u failed (NGX 0x%08X)\n", renderWidth, renderHeight, outputWidth,
+-                     outputHeight, (unsigned)result);
+-        feature = nullptr;
++        releaseFeature();
+         return 0;
+     }
+     renderWidthNow = renderWidth;
+@@ -173,22 +236,48 @@
+     {
+         return 0;
+     }
+-    NVSDK_NGX_D3D12_DLSS_Eval_Params evaluate = {};
+-    evaluate.Feature.pInColor = frame->colour;
+-    evaluate.Feature.pInOutput = frame->output;
+-    evaluate.pInDepth = frame->depth;
+-    evaluate.pInMotionVectors = frame->motion;
+-    evaluate.InJitterOffsetX = frame->jitterX;
+-    evaluate.InJitterOffsetY = frame->jitterY;
+-    evaluate.InRenderSubrectDimensions.Width = renderWidthNow;
+-    evaluate.InRenderSubrectDimensions.Height = renderHeightNow;
+-    evaluate.InReset = frame->reset;
+-    evaluate.InMVScaleX = 1.0f;
+-    evaluate.InMVScaleY = 1.0f;
+-    evaluate.InPreExposure = 1.0f;
+-    evaluate.InExposureScale = 1.0f;
+-    evaluate.InFrameTimeDeltaInMsec = frame->frameMilliseconds;
+-    const NVSDK_NGX_Result result = NGX_D3D12_EVALUATE_DLSS_EXT(list, feature, parameters, &evaluate);
++    NVSDK_NGX_Result result;
++    if (reconstructParameters)
++    {
++        NVSDK_NGX_D3D12_DLSSD_Eval_Params evaluate = {};
++        evaluate.pInDiffuseAlbedo = frame->albedo;
++        evaluate.pInSpecularAlbedo = frame->gloss;
++        evaluate.pInNormals = frame->normals;
++        evaluate.pInRoughness = frame->normals;
++        evaluate.pInColor = frame->colour;
++        evaluate.pInOutput = frame->output;
++        evaluate.pInDepth = frame->depth;
++        evaluate.pInMotionVectors = frame->motion;
++        evaluate.pInMotionVectorsReflections = frame->motion;   /* nothing here is mirrored by rays */
++        evaluate.InJitterOffsetX = frame->jitterX;
++        evaluate.InJitterOffsetY = frame->jitterY;
++        evaluate.InRenderSubrectDimensions.Width = renderWidthNow;
++        evaluate.InRenderSubrectDimensions.Height = renderHeightNow;
++        evaluate.InReset = frame->reset;
++        evaluate.InMVScaleX = 1.0f;
++        evaluate.InMVScaleY = 1.0f;
++        evaluate.InFrameTimeDeltaInMsec = frame->frameMilliseconds;
++        result = NGX_D3D12_EVALUATE_DLSSD_EXT(list, feature, reconstructParameters, &evaluate);
++    }
++    else
++    {
++        NVSDK_NGX_D3D12_DLSS_Eval_Params evaluate = {};
++        evaluate.Feature.pInColor = frame->colour;
++        evaluate.Feature.pInOutput = frame->output;
++        evaluate.pInDepth = frame->depth;
++        evaluate.pInMotionVectors = frame->motion;
++        evaluate.InJitterOffsetX = frame->jitterX;
++        evaluate.InJitterOffsetY = frame->jitterY;
++        evaluate.InRenderSubrectDimensions.Width = renderWidthNow;
++        evaluate.InRenderSubrectDimensions.Height = renderHeightNow;
++        evaluate.InReset = frame->reset;
++        evaluate.InMVScaleX = 1.0f;
++        evaluate.InMVScaleY = 1.0f;
++        evaluate.InPreExposure = 1.0f;
++        evaluate.InExposureScale = 1.0f;
++        evaluate.InFrameTimeDeltaInMsec = frame->frameMilliseconds;
++        result = NGX_D3D12_EVALUATE_DLSS_EXT(list, feature, parameters, &evaluate);
++    }
+     if (NVSDK_NGX_FAILED(result))
+     {
+         static int logged = 0;
+@@ -322,11 +411,7 @@
+ extern "C" void rsx_dlss_stop(void)
+ {
+     rsx_dlss_between_release();
+-    if (feature)
+-    {
+-        NVSDK_NGX_D3D12_ReleaseFeature(feature);
+-        feature = nullptr;
+-    }
++    releaseFeature();
+     if (parameters)
+     {
+         NVSDK_NGX_D3D12_DestroyParameters(parameters);
+@@ -351,7 +436,15 @@
+     return 0;
+ }
+ extern "C" int rsx_dlss_render_size(rsx_dlss_mode, uint32_t, uint32_t, uint32_t*, uint32_t*) { return 0; }
+-extern "C" int rsx_dlss_create(ID3D12GraphicsCommandList*, rsx_dlss_mode, uint32_t, uint32_t, uint32_t, uint32_t, int) { return 0; }
++extern "C" int rsx_dlss_reconstruct_available(char* reason, uint32_t reasonSize)
++{
++    if (reason && reasonSize)
++    {
++        std::snprintf(reason, reasonSize, "this build was made without the DLSS SDK");
++    }
++    return 0;
++}
++extern "C" int rsx_dlss_create(ID3D12GraphicsCommandList*, rsx_dlss_mode, uint32_t, uint32_t, uint32_t, uint32_t, int, int) { return 0; }
+ extern "C" int rsx_dlss_evaluate(ID3D12GraphicsCommandList*, const rsx_dlss_frame*) { return 0; }
+ extern "C" int rsx_dlss_between_available(char* reason, uint32_t reasonSize)
+ {
+diff --git a/libs/video/rsx_dlss.h b/libs/video/rsx_dlss.h
+--- a/libs/video/rsx_dlss.h
++++ b/libs/video/rsx_dlss.h
+@@ -1,9 +1,9 @@
+ /*
+- * rsx_dlss.h -- NVIDIA DLSS super resolution / DLAA and frame generation for
+- * the D3D12 renderer (rsx_live_draw.c), through NGX. Built only when the DLSS
+- * SDK is given to CMake (PS3RECOMP_DLSS_SDK); without it every call reports
+- * "unavailable".
+- * The SDK and its DLL are NVIDIA's and are not part of this repository.
++ * rsx_dlss.h -- NVIDIA DLSS super resolution / DLAA, Ray Reconstruction and
++ * frame generation for the D3D12 renderer (rsx_live_draw.c), through NGX. Built
++ * only when the DLSS SDK is given to CMake (PS3RECOMP_DLSS_SDK); without it
++ * every call reports "unavailable".
++ * The SDK and its DLLs are NVIDIA's and are not part of this repository.
+  */
+ #ifndef RSX_DLSS_H
+ #define RSX_DLSS_H
+@@ -38,11 +38,17 @@
+ int rsx_dlss_render_size(rsx_dlss_mode mode, uint32_t outputWidth, uint32_t outputHeight,
+                          uint32_t* renderWidth, uint32_t* renderHeight);
+ 
++/* Ray Reconstruction: DLSS that also takes out the noise of light by a few rays
++ * a pixel. Needs rsx_dlss_start. 1 when the card, the driver and nvngx_dlssd.dll
++ * (beside nvngx_dlss.dll) can do it; otherwise `reason` says why not. */
++int rsx_dlss_reconstruct_available(char* reason, uint32_t reasonSize);
++
+ /* Makes the DLSS feature for these sizes (recorded on `list`). The one before
+  * is released, so the GPU must be done with it. `hdr`: colour is linear and
+- * may exceed 1; otherwise it is display encoded, 0-1. */
++ * may exceed 1; otherwise it is display encoded, 0-1. `reconstruct`: with Ray
++ * Reconstruction, whose colour is always linear. */
+ int rsx_dlss_create(struct ID3D12GraphicsCommandList* list, rsx_dlss_mode mode, uint32_t renderWidth,
+-                    uint32_t renderHeight, uint32_t outputWidth, uint32_t outputHeight, int hdr);
++                    uint32_t renderHeight, uint32_t outputWidth, uint32_t outputHeight, int hdr, int reconstruct);
+ 
+ typedef struct rsx_dlss_frame
+ {
+@@ -55,6 +61,10 @@
+                                      * a point lands this much right of and below where it would without jitter */
+     int reset;                      /* nothing in common with the frame before */
+     float frameMilliseconds;
++    /* For Ray Reconstruction only, as large as colour and in the same state. */
++    struct ID3D12Resource* albedo;  /* what a surface sends back of the light that falls on it, linear */
++    struct ID3D12Resource* gloss;   /* ... as a mirror does */
++    struct ID3D12Resource* normals; /* xyz, length 1 or nothing; w the roughness */
+ } rsx_dlss_frame;
+ 
+ /* Records the upscale. It leaves the list's descriptor heaps, pipeline and
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -87,6 +87,8 @@
+ void rsx_live_draw_set_rtgi(int level) { (void)level; }
+ void rsx_live_draw_set_rtao(int enabled) { (void)enabled; }
+ int rsx_live_draw_get_rtao(const char** status) { if (status) *status = "not available here"; return 0; }
++void rsx_live_draw_set_reconstruction(int enabled) { (void)enabled; }
++int rsx_live_draw_get_reconstruction(const char** status) { if (status) *status = "Not available"; return 0; }
+ int rsx_live_draw_get_rtgi(const char** status) { if (status) *status = "not available here"; return 0; }
+ void rsx_live_draw_set_repeat_draws(int e) { (void)e; }
+ void rsx_live_draw_set_sharpening(u32 p) { (void)p; }
+@@ -276,7 +278,17 @@
+ #define UAV_WARP_RESULT   (SRV_WARP_NEAREST + 4)
+ /* Ray traced light (rsx_live_draw_rt.h): ld_rt_images.own, one for each size. */
+ #define SRV_RT_OWN        (SRV_WARP_NEAREST + 5)
+-#define SRV_CPU_HEAP_TOTAL (SRV_RT_OWN + 2)
++#define SRV_RT_RESPONSE   (SRV_RT_OWN + 2)
++#define SRV_RT_NORMALS    (SRV_RT_OWN + 4)
++/* What DLSS Ray Reconstruction goes by (rsx_live_draw_dlss.h). */
++#define UAV_DLSS_ALBEDO   (SRV_RT_OWN + 6)
++#define UAV_DLSS_NORMALS  (SRV_RT_OWN + 7)
++#define UAV_DLSS_GLOSS    (SRV_RT_OWN + 8)
++/* ... and what takes its noise out for everything else (ld_rt_calm), one for each size. */
++#define SRV_RT_NOISE      (SRV_RT_OWN + 9)
++#define SRV_RT_CALM       (SRV_RT_OWN + 11)
++#define UAV_RT_CALM       (SRV_RT_OWN + 13)
++#define SRV_CPU_HEAP_TOTAL (SRV_RT_OWN + 15)
+ /* RTVs after the back buffers' and the surfaces': SMAA's three, the shadow
+  * masks' two, HDR's two, DLSS's one, frame generation's one and its finished
+  * frames' six. */
+@@ -345,6 +357,8 @@
+     u32 dlss_zslot;           /* ... and the depth buffer it was drawn with (zdepth_get) */
+     u32 dlss_flat;            /* the last of them that began with something flat in it */
+     u32 occluded;             /* the scene in it has XeGTAO's ambient occlusion (ld_ao_take_step) */
++    u32 noise_picture;        /* g.dlss_picture that got light by one ray a pixel: while it is dlss_picture as well, the
++                               * noise of that is in here (ld_rt_noise_in) */
+     float clear_colour[4];    /* what it was last cleared to */
+     u32 hdr_stage;            /* with a float scene: LD_HDR_STAGE_*, since the draws of frame hdr_frame */
+     u32 hdr_frame;
+@@ -748,6 +762,8 @@
+ static volatile LONG g_ld_requested_rtgi = 0;
+ /* Whether the ambient occlusion is worked out by rays (rsx_live_draw_set_rtao). */
+ static volatile LONG g_ld_requested_rtao = 0;
++/* Whether it is to be by one ray a pixel and Ray Reconstruction (rsx_live_draw_set_reconstruction). */
++static volatile LONG g_ld_requested_reconstruction = 0;
+ static u64 g_ld_repeat_hits = 0;
+ static volatile LONG g_ld_pso_jobs_pending = 0;
+ static volatile LONG g_ld_pso_jobs_done = 0;
+@@ -3058,6 +3074,17 @@
+ int rsx_live_draw_get_rtao(const char** status)
+ {
+     return ld_rt_status(status);
++}
++
++void rsx_live_draw_set_reconstruction(int enabled)
++{
++    InterlockedExchange(&g_ld_requested_reconstruction, enabled ? 1 : 0);
++}
++
++static int ld_dlss_reconstruct_status(const char** status);
++int rsx_live_draw_get_reconstruction(const char** status)
++{
++    return ld_dlss_reconstruct_status(status);
+ }
+ 
+ static const char* ld_dlss_status_text(void);
+@@ -7785,6 +7812,15 @@
+ static const char* ld_dlss_status_text(void)
+ {
+     return g.ready ? g_ld_dlss.status : "";
++}
++
++static int ld_dlss_reconstruct_status(const char** status)
++{
++    if (status)
++    {
++        *status = g.ready ? g_ld_dlss.reconstructStatus : "";
++    }
++    return g.ready && g.dlss_w && !g_ld_dlss.failed && g_ld_dlss.reconstructs;
+ }
+ 
+ static int ld_current_vertex_layout(rsx_vertex_layout_plan* layout)
+@@ -13910,7 +13946,8 @@
+     const u32 required_srv_tables = 1u + (vtex_mask != 0) + (lightStep ? LD_RT_TABLES : 0u) +
+                                     (occlusionStep ? LD_AO_TABLES : 0u) + (toneMapScene ? 1u : 0u) +
+                                     (makePicture ? LD_FG_TABLES : 0u) +
+-                                    (upscaledSource != LD_INVALID_SURFACE ? LD_DLSS_TABLES : 0u);
++                                    (upscaledSource != LD_INVALID_SURFACE ? LD_DLSS_TABLES : 0u) +
++                                    (n_surf_used ? LD_RT_CALM_TABLES : 0u);
+     if (g.srv_ring_used + required_srv_tables > ld_srv_end() ||
+         sampler_table_needs_flush(smp_slots)) {
+         /* Every descriptor referenced by the old command list is consumed
+@@ -13964,6 +14001,13 @@
+                 slots[u] = SRV_DLSS_DEPTH0 + g_ld_dlss.steadyNow;
+             }
+         }
++    }
++    u32 calmSource = LD_INVALID_SURFACE;
++    const u32 calmSlot = ld_rt_calm_source(target, sceneUpscaled ? upscaledSource : LD_INVALID_SURFACE, surf_used, n_surf_used,
++                                           &calmSource);
++    for (u32 u = 0; u < SRV_TABLE_SIZE && calmSlot; u++)
++    {
++        slots[u] = slots[u] == SRV_SURFACE_BASE + calmSource ? calmSlot : slots[u];
+     }
+     if (g.dlss_w)
+     {
+@@ -18840,6 +18884,8 @@
+           last_present_target = target;
+       } }
+     ID3D12Resource* srcimg = presented_surface->tex;
++    ld_dlss_turn();
++    if (!g.ready) return;
+     ld_fg_update();
+     ld_sync_swapchain_size();
+     ld_hdr_sync_swapchain();
+diff --git a/libs/video/rsx_live_draw.h b/libs/video/rsx_live_draw.h
+--- a/libs/video/rsx_live_draw.h
++++ b/libs/video/rsx_live_draw.h
+@@ -277,6 +277,16 @@
+  * `status`: why not. */
+ void rsx_live_draw_set_rtao(int enabled);
+ int rsx_live_draw_get_rtao(const char** status);
++/* NVIDIA DLSS Ray Reconstruction in place of DLSS's own upscaling, while the
++ * traced light below is on: every pixel sends a ray of its own for the light
++ * from everywhere and one to the sun, and DLSS takes out the noise. That light
++ * has what is close by in it, so there is no ambient occlusion over it, the
++ * scene shade above included. What else reads the scene (the bloom) gets it
++ * without the noise. Where a picture does not go through DLSS (comic pages) and
++ * where the light is painted on it stays as it is without this. Live. _get_: 1
++ * while it runs; `status`: what it does or lacks. */
++void rsx_live_draw_set_reconstruction(int enabled);
++int rsx_live_draw_get_reconstruction(const char** status);
+ 
+ /* Light by rays (rsx_live_draw_rt.h; NVIDIA RTXGI): 0 off; 1 the light that
+  * comes from the sky and off the surfaces around a place, instead of the game's
+diff --git a/libs/video/rsx_live_draw_ao.h b/libs/video/rsx_live_draw_ao.h
+--- a/libs/video/rsx_live_draw_ao.h
++++ b/libs/video/rsx_live_draw_ao.h
+@@ -52,6 +52,7 @@
+ static void ld_rt_occlude(u32 width, u32 height, u32 squeeze, u32 rays, float beyond, ID3D12Resource* solid, ID3D12Resource* term);
+ static u32 ld_rt_own_slot(void);
+ static void ld_rt_own_readable(int readable);
++static int ld_rt_noisy_now(u32 depthSlot);
+ 
+ /* Descriptor tables ld_ao_take_step takes. */
+ #define LD_AO_TABLES 4u
+@@ -983,6 +984,12 @@
+     const u32 height = ld_surface_scaled(scene, scene->h);
+     const u32 squeeze = scene->halved ? 1u : 2u;
+     const u32 width = sceneWidth / squeeze;
++    if (step == LD_AO_APPLY && ld_rt_noisy_now(ao->depthSlot))
++    {
++        scene->occluded = 1;             /* its light came with it */
++        ao->outcome = LD_AO_APPLIED;
++        return;
++    }
+     const int lost = step == LD_AO_APPLY && !ao->votes;
+     if (!depth->had_write && !depth->snapshot_valid)
+     {
+diff --git a/libs/video/rsx_live_draw_dlss.h b/libs/video/rsx_live_draw_dlss.h
+--- a/libs/video/rsx_live_draw_dlss.h
++++ b/libs/video/rsx_live_draw_dlss.h
+@@ -43,6 +43,7 @@
+ #define LD_DLSS_UPLOAD_BANK_BYTES (16u * 1024u * 1024u)
+ /* "no object moved here" in the velocity target. */
+ #define LD_DLSS_NO_VELOCITY 65504.0f
++#define LD_DLSS_GUIDES 3u
+ 
+ typedef struct {
+     u64 key;                  /* what was drawn: geometry and vertex program */
+@@ -75,6 +76,11 @@
+     char status[192];
+     u32 outputWidth, outputHeight;
+     int failed;               /* DLSS made one frame and then could not: not used again */
++    /* Ray Reconstruction in place of DLSS's own upscaling (ld_dlss_turn). */
++    int reconstructs;
++    int reconstructRefused;   /* it could not be made, or failed: not again until it has been turned off */
++    char reconstructStatus[192];
++    int startsOver;           /* what is in DLSS's place now has seen no picture yet */
+     /* This picture's jitter: in render pixels, and in clip space. */
+     u32 jitterPicture;
+     u32 jitterPhase;
+@@ -102,6 +108,8 @@
+     ID3D12Resource* velocity;       /* render size, what moved on its own; rests in PIXEL_SHADER_RESOURCE */
+     ID3D12Resource* linearColour;   /* render size, the scene as DLSS takes it; rests in UNORDERED_ACCESS */
+     ID3D12Resource* motion;         /* render size; rests in UNORDERED_ACCESS */
++    ID3D12Resource* guides[LD_DLSS_GUIDES];     /* render size, for Ray Reconstruction: albedo, normals, gloss
++                                                 * (rsx_dlss_frame); rest in UNORDERED_ACCESS */
+     ID3D12Resource* output;         /* render scale, from DLSS; rests in UNORDERED_ACCESS */
+     ID3D12Resource* encoded;        /* ... and as the game's surfaces hold it; rests in PIXEL_SHADER_RESOURCE */
+     ID3D12Resource* steadyDepth[2]; /* render scale, this frame's and the last one's; PIXEL_SHADER_RESOURCE */
+@@ -137,6 +145,27 @@
+ 
+ static ld_dlss_state g_ld_dlss;
+ 
++/* rsx_live_draw_rt.h: whether there is traced light, and at which level; the
++ * response and the normals of the scene that is drawn at this size with this
++ * depth buffer. 0: there are none. */
++static int ld_rt_on(void);
++static int ld_rt_level(void);
++static int ld_rt_guides(u32 depthSlot, u32 width, u32 height, u32 slots[2], ID3D12Resource* textures[2]);
++/* ... whether there is noise of one ray a pixel in that surface; and that surface without it, in this slot (0: no). */
++static u32 ld_rt_noise_in(u32 index);
++static u32 ld_rt_calm(u32 index);
++
++/* Whether the scene that is being drawn may have the noise of light by one ray a
++ * pixel in it: Ray Reconstruction is in DLSS's place, and everything looks as if
++ * the picture went through it before anybody sees it. Where it does not after all
++ * ld_rt_calm takes the noise out, and with it the finer light. */
++static int ld_dlss_takes_noise(void)
++{
++    const ld_dlss_state* dlss = &g_ld_dlss;
++    return g.dlss_w && dlss->reconstructs && !dlss->reconstructRefused && !g.dlss_plain && dlss->fittingFrames >= 2u &&
++           !dlss->flow.restarts && !dlss->flow.resolved && !dlss->flow.blended && !dlss->flow.mixed;
++}
++
+ /* ---------------------------------------------------------------------------
+  * Shaders
+  * -----------------------------------------------------------------------*/
+@@ -147,10 +176,15 @@
+     "Texture2D<float4> upscaled : register(t3);       /* what DLSS made */\n"
+     "Texture2D<float2> motionIn : register(t4);\n"
+     "Texture2D<float4> depthBefore : register(t5);    /* steadyDepth of the frame before */\n"
++    "Texture2D<float4> response : register(t6);       /* rsx_live_draw_rt.h */\n"
++    "Texture2D<float4> normals : register(t7);\n"
+     "RWTexture2D<float4> linearColour : register(u0);\n"
+     "RWTexture2D<float2> motion : register(u1);\n"
+     "RWTexture2D<float4> encoded : register(u2);\n"
+     "RWTexture2D<float> steadyDepth : register(u3);\n"
++    "RWTexture2D<unorm float4> albedoOut : register(u4);\n"
++    "RWTexture2D<float4> normalsOut : register(u5);\n"
++    "RWTexture2D<unorm float4> glossOut : register(u6);\n"
+     "SamplerState linearClamp : register(s0);\n"
+     "cbuffer DlssConstants : register(b0)\n"
+     "{\n"
+@@ -162,6 +196,8 @@
+     "    float highRange;                  /* 1: the scene may exceed white */\n"
+     "    float view;                       /* diagnostics: 1 motion, 2 what moved on its own */\n"
+     "    float frameTurn;                  /* 0-1, another value every frame: turns a noise pattern */\n"
++    "    float guided;                     /* 1: there are a response and normals */\n"
++    "    float shaded;                     /* 1: rsx_scene_shade counts; 0: its light has that in it already */\n"
+     "};\n";
+ 
+ /* From the scene as drawn to what DLSS takes. RSX_SCENE_SHADE: the title has
+@@ -178,7 +214,10 @@
+     "     * DLSS wants that linear, and a picture within 0-1 encoded. */\n"
+     "    float3 colour = max(sceneColour[id.xy].rgb, 0.0);\n"
+     "#ifdef RSX_SCENE_SHADE\n"
+-    "    colour *= rsx_scene_shade(id.xy, ((float2)id.xy + 0.5) * renderSize.zw, frameTurn);\n"
++    "    if (shaded > 0.5)\n"
++    "    {\n"
++    "        colour *= rsx_scene_shade(id.xy, ((float2)id.xy + 0.5) * renderSize.zw, frameTurn);\n"
++    "    }\n"
+     "#endif\n"
+     "    linearColour[id.xy] = float4(highRange > 0.5 ? pow(colour, 2.2) : min(colour, 1.0), 1.0);\n"
+     "    float2 moved = objectMotion[id.xy];\n"
+@@ -196,6 +235,23 @@
+     "        }\n"
+     "    }\n"
+     "    motion[id.xy] = clamp(moved, -4.0 * renderSize.xy, 4.0 * renderSize.xy);\n"
++    "#ifdef RSX_RECONSTRUCT\n"
++    "    /* What Ray Reconstruction goes by. The response is half of what the game's\n"
++    "     * shader makes of a lamp of 1, the scene half of what is shown, both in the\n"
++    "     * numbers of a display: four times it, as light adds up, is the part a\n"
++    "     * surface sends back. Things with a light of their own (a lamp, water, the\n"
++    "     * sky) have none; what is seen of them is the next best. Nothing in the game\n"
++    "     * says how rough something is. */\n"
++    "    const float4 answer = guided > 0.5 ? response[id.xy] : 0.0;\n"
++    "    const float4 known = guided > 0.5 ? normals[id.xy] : 0.0;\n"
++    "    const float3 normal = known.xyz * 2.0 - 1.0;\n"
++    "    const bool painted = max(answer.r, max(answer.g, answer.b)) > 0.005;\n"
++    "    const float3 paint = painted ? 4.0 * answer.rgb : 2.0 * colour / (1.0 + max(colour.r, max(colour.g, colour.b)));\n"
++    "    const bool nothing = sceneDepth[id.xy].x >= 1.0;\n"
++    "    albedoOut[id.xy] = float4(nothing ? 0.5 : clamp(pow(paint, 2.2), 0.01, 1.0), 1.0);\n"
++    "    normalsOut[id.xy] = float4(!nothing && known.a > 0.9 && dot(normal, normal) > 0.1 ? normalize(normal) : 0.0, nothing ? 0.0 : 0.8);\n"
++    "    glossOut[id.xy] = nothing ? 0.0 : 0.03;\n"
++    "#endif\n"
+     "}\n";
+ 
+ /* From what DLSS made to what the game's resolve reads: the picture encoded
+@@ -553,20 +609,23 @@
+ 
+ /* u0-u7 follow t0-t7 in the one descriptor table. */
+ #define LD_DLSS_UAV_IN_TABLE 8u
+-#define LD_DLSS_COMPUTE_CONSTANTS 30u
+-
+-/* `shade`: the title's scene shading, for the first pass; NULL for none. */
+-static ID3D12PipelineState* ld_dlss_compute_pipeline(const char* pass, const char* shade)
++#define LD_DLSS_COMPUTE_CONSTANTS 32u
++
++/* `shade`: the title's scene shading, for the first pass; NULL for none.
++ * `reconstruct`: that pass also makes what Ray Reconstruction goes by. */
++static ID3D12PipelineState* ld_dlss_compute_pipeline(const char* pass, const char* shade, int reconstruct)
+ {
+     static const char shadeDefine[] = "\n#define RSX_SCENE_SHADE 1\n";
+-    const size_t length = sizeof(k_ld_dlss_declarations_hlsl) + strlen(pass) +
++    const char* reconstructDefine = reconstruct ? "\n#define RSX_RECONSTRUCT 1\n" : "";
++    const size_t length = sizeof(k_ld_dlss_declarations_hlsl) + strlen(pass) + strlen(reconstructDefine) +
+                           (shade ? sizeof(shadeDefine) + strlen(shade) : 0u) + 1u;
+     char* source = (char*)malloc(length);
+     if (!source)
+     {
+         return NULL;
+     }
+-    snprintf(source, length, "%s%s%s%s", k_ld_dlss_declarations_hlsl, shade ? shade : "", shade ? shadeDefine : "", pass);
++    snprintf(source, length, "%s%s%s%s%s", k_ld_dlss_declarations_hlsl, shade ? shade : "", shade ? shadeDefine : "",
++             reconstructDefine, pass);
+     ID3DBlob* shader = ld_dlss_compile(source, "main", "cs_5_0", 'C');
+     free(source);
+     if (!shader)
+@@ -648,8 +707,8 @@
+     {
+         return 0;
+     }
+-    g_ld_dlss.preparePipeline = ld_dlss_compute_pipeline(k_ld_dlss_prepare_hlsl, NULL);
+-    g_ld_dlss.finishPipeline = ld_dlss_compute_pipeline(k_ld_dlss_finish_hlsl, NULL);
++    g_ld_dlss.preparePipeline = ld_dlss_compute_pipeline(k_ld_dlss_prepare_hlsl, NULL, 0);
++    g_ld_dlss.finishPipeline = ld_dlss_compute_pipeline(k_ld_dlss_finish_hlsl, NULL, 0);
+     return g_ld_dlss.preparePipeline && g_ld_dlss.finishPipeline;
+ }
+ 
+@@ -776,7 +835,7 @@
+     const int highRange = ld_float_targets_active();
+     if (!rsx_dlss_render_size(dlss->mode, dlss->outputWidth, dlss->outputHeight, &width, &height) ||
+         !ld_dlss_make_pipelines() || !ld_dlss_make_resources(width, height) ||
+-        !rsx_dlss_create(g.list, dlss->mode, width, height, dlss->outputWidth, dlss->outputHeight, highRange))
++        !rsx_dlss_create(g.list, dlss->mode, width, height, dlss->outputWidth, dlss->outputHeight, highRange, 0))
+     {
+         snprintf(dlss->status, sizeof(dlss->status), "Not available: it could not be set up for %ux%u",
+                  dlss->outputWidth, dlss->outputHeight);
+@@ -802,6 +861,34 @@
+     }
+ }
+ 
++/* The textures Ray Reconstruction goes by; the GPU must be done with them. */
++static void ld_dlss_release_guides(void)
++{
++    for (u32 index = 0; index < LD_DLSS_GUIDES; index++)
++    {
++        ld_dlss_release(g_ld_dlss.guides[index]);
++        g_ld_dlss.guides[index] = NULL;
++    }
++}
++
++static int ld_dlss_make_guides(void)
++{
++    static const DXGI_FORMAT formats[LD_DLSS_GUIDES] = {DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
++                                                        DXGI_FORMAT_R8G8B8A8_UNORM};
++    static const wchar_t* const names[LD_DLSS_GUIDES] = {L"dlss albedo", L"dlss normals", L"dlss gloss"};
++    for (u32 index = 0; index < LD_DLSS_GUIDES; index++)
++    {
++        g_ld_dlss.guides[index] = ld_dlss_texture(g.dlss_w, g.dlss_h, formats[index], D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS, names[index]);
++        if (!g_ld_dlss.guides[index])
++        {
++            return 0;
++        }
++        ld_dlss_uav_write(UAV_DLSS_ALBEDO + index, g_ld_dlss.guides[index]);
++    }
++    return 1;
++}
++
+ /* At shutdown: the GPU is idle and no pipeline is being built. */
+ static void ld_dlss_stop(void)
+ {
+@@ -820,6 +907,7 @@
+     ld_dlss_release(dlss->velocity);
+     ld_dlss_release(dlss->linearColour);
+     ld_dlss_release(dlss->motion);
++    ld_dlss_release_guides();
+     ld_dlss_release(dlss->output);
+     ld_dlss_release(dlss->encoded);
+     ld_dlss_release(dlss->steadyDepth[0]);
+@@ -896,7 +984,8 @@
+     {
+         dlss->jitterPicture = g.dlss_picture;
+         const double ratio = (double)dlss->outputHeight / (double)g.dlss_h;
+-        const u32 phases = (u32)(8.0 * ratio * ratio + 0.999);
++        u32 phases = (u32)(8.0 * ratio * ratio + 0.999);
++        phases = dlss->reconstructs && phases < 64u ? 64u : phases;      /* it wants more of them, 32 at least */
+         const u32 index = dlss->jitterPhase % phases + 1u;
+         dlss->jitter[0] = ld_dlss_halton(index, 2) - 0.5f;
+         dlss->jitter[1] = ld_dlss_halton(index, 3) - 0.5f;
+@@ -1069,6 +1158,7 @@
+             {
+                 surface->dlss_picture = g.dlss_picture;
+                 surface->dlss_zslot = source->dlss_zslot;
++                surface->noise_picture = source->noise_picture;
+             }
+         }
+         if (surface->dlss_picture != g.dlss_picture)
+@@ -1241,8 +1331,8 @@
+ 
+ /* Brings the picture in surface `twinIndex` into `target`, as DLSS finished it
+  * if it did, with its alpha: the Netherworld's trails of light are laid over
+- * the scene by theirs, and without it they covered everything with black. One
+- * descriptor table. */
++ * the scene by theirs, and without it they covered everything with black. Two
++ * descriptor tables. */
+ static void ld_dlss_take_twin(u32 target, u32 twinIndex)
+ {
+     surface_t* surface = &g.surfaces[target];
+@@ -1255,7 +1345,8 @@
+         slots[slotIndex] = SRV_WHITE;
+     }
+     const int finished = ld_dlss_result_is(twinIndex);
+-    slots[0] = finished ? SRV_DLSS_ENCODED : SRV_SURFACE_BASE + twinIndex;
++    const u32 calm = finished ? 0u : ld_rt_calm(twinIndex);
++    slots[0] = finished ? SRV_DLSS_ENCODED : calm ? calm : SRV_SURFACE_BASE + twinIndex;
+     const D3D12_GPU_DESCRIPTOR_HANDLE table = srv_table(slots);
+     if (!pipeline || !table.ptr)
+     {
+@@ -1315,7 +1406,7 @@
+         {
+             return 1;
+         }
+-        if (g.srv_ring_used >= ld_srv_end())
++        if (g.srv_ring_used + 2u > ld_srv_end())
+         {
+             ld_flush(LD_FLUSH_DESCRIPTOR_RING);
+             if (!g.ready)
+@@ -2164,7 +2255,7 @@
+     }
+     LARGE_INTEGER began;
+     QueryPerformanceCounter(&began);
+-    const int highRange = ld_float_targets_active();
++    const int highRange = ld_float_targets_active() || dlss->reconstructs;
+     const ld_dlss_log* now = dlss->logs[dlss->logNow];
+     const ld_dlss_log* before = dlss->logs[dlss->logNow ^ 1u];
+     ld_dlss_matrix camera;
+@@ -2213,12 +2304,17 @@
+     }
+     constants[28] = view;
+     constants[29] = (float)fmod((double)dlss->jitterPhase * 0.6180339887498949, 1.0);
++    u32 guideSlots[2] = {SRV_WHITE, SRV_WHITE};
++    ID3D12Resource* guidesFrom[2] = {NULL, NULL};
++    const int guided = dlss->reconstructs && ld_rt_guides(depthSlot, g.dlss_w, g.dlss_h, guideSlots, guidesFrom);
++    constants[30] = guided ? 1.0f : 0.0f;
++    constants[31] = ld_rt_noise_in(source) ? 0.0f : 1.0f;
+ 
+     /* The title's shading of the scene, rebuilt when it changes (a setting). */
+     const char* shade = (const char*)InterlockedCompareExchangePointer(&g_ld_scene_shade, NULL, NULL);
+     if (shade != dlss->shadeSource)
+     {
+-        ID3D12PipelineState* pipeline = ld_dlss_compute_pipeline(k_ld_dlss_prepare_hlsl, shade);
++        ID3D12PipelineState* pipeline = ld_dlss_compute_pipeline(k_ld_dlss_prepare_hlsl, shade, dlss->reconstructs);
+         if (pipeline)
+         {
+             ld_wait_idle();
+@@ -2231,10 +2327,15 @@
+     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     const D3D12_RESOURCE_STATES write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+     const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+-    D3D12_RESOURCE_BARRIER barriers[9];
++    D3D12_RESOURCE_BARRIER barriers[11u + LD_DLSS_GUIDES];
+     ld_dlss_barrier(&barriers[0], scene->tex, D3D12_RESOURCE_STATE_RENDER_TARGET, read);
+     ld_dlss_barrier(&barriers[1], depth->snapshot, rest, read);
+-    g.list->lpVtbl->ResourceBarrier(g.list, 2, barriers);
++    if (guided)
++    {
++        ld_dlss_barrier(&barriers[2], guidesFrom[0], D3D12_RESOURCE_STATE_RENDER_TARGET, read);
++        ld_dlss_barrier(&barriers[3], guidesFrom[1], D3D12_RESOURCE_STATE_RENDER_TARGET, read);
++    }
++    g.list->lpVtbl->ResourceBarrier(g.list, guided ? 4u : 2u, barriers);
+     u32 slots[SRV_TABLE_SIZE];
+     for (u32 slotIndex = 0; slotIndex < SRV_TABLE_SIZE; slotIndex++)
+     {
+@@ -2246,10 +2347,23 @@
+     slots[LD_DLSS_UAV_IN_TABLE + 0u] = UAV_DLSS_LINEAR;
+     slots[LD_DLSS_UAV_IN_TABLE + 1u] = UAV_DLSS_MOTION;
+     slots[LD_DLSS_UAV_IN_TABLE + 2u] = UAV_DLSS_ENCODED;
++    if (dlss->reconstructs)
++    {
++        slots[6] = guideSlots[0];
++        slots[7] = guideSlots[1];
++        slots[LD_DLSS_UAV_IN_TABLE + 4u] = UAV_DLSS_ALBEDO;
++        slots[LD_DLSS_UAV_IN_TABLE + 5u] = UAV_DLSS_NORMALS;
++        slots[LD_DLSS_UAV_IN_TABLE + 6u] = UAV_DLSS_GLOSS;
++    }
+     ld_dlss_dispatch(dlss->preparePipeline, slots, constants, g.dlss_w, g.dlss_h);
++    const u32 guideCount = dlss->reconstructs ? LD_DLSS_GUIDES : 0u;
+     ld_dlss_barrier(&barriers[0], dlss->linearColour, write, read);
+     ld_dlss_barrier(&barriers[1], dlss->motion, write, read);
+-    g.list->lpVtbl->ResourceBarrier(g.list, 2, barriers);
++    for (u32 index = 0; index < guideCount; index++)
++    {
++        ld_dlss_barrier(&barriers[2u + index], dlss->guides[index], write, read);
++    }
++    g.list->lpVtbl->ResourceBarrier(g.list, 2u + guideCount, barriers);
+ 
+     LARGE_INTEGER frequency;
+     QueryPerformanceFrequency(&frequency);
+@@ -2261,11 +2375,15 @@
+     frame.output = dlss->output;
+     frame.jitterX = dlss->jitter[0];
+     frame.jitterY = dlss->jitter[1];
+-    frame.reset = !cameraKnown;
++    frame.reset = !cameraKnown || dlss->startsOver;
++    frame.albedo = dlss->guides[0];
++    frame.normals = dlss->guides[1];
++    frame.gloss = dlss->guides[2];
+     const double milliseconds =
+         dlss->resultTicks ? 1000.0 * (double)(began.QuadPart - dlss->resultTicks) / (double)frequency.QuadPart : 16.7;
+     frame.frameMilliseconds = (float)(milliseconds < 1.0 ? 1.0 : (milliseconds > 100.0 ? 100.0 : milliseconds));
+     const int upscaled = rsx_dlss_evaluate(g.list, &frame);
++    dlss->startsOver = 0;
+ 
+     const u32 steadyBefore = dlss->steadyNow;
+     const u32 steadyNow = steadyBefore ^ 1u;
+@@ -2292,7 +2410,16 @@
+     ld_dlss_barrier(&barriers[6], scene->tex, read, D3D12_RESOURCE_STATE_RENDER_TARGET);
+     ld_dlss_barrier(&barriers[7], dlss->steadyDepth[steadyBefore], read, rest);
+     ld_dlss_barrier(&barriers[8], dlss->steadyDepth[steadyNow], write, rest);
+-    g.list->lpVtbl->ResourceBarrier(g.list, 9, barriers);
++    u32 backCount = 9;
++    for (u32 index = 0; index < guideCount; index++)
++    {
++        ld_dlss_barrier(&barriers[backCount++], dlss->guides[index], read, write);
++    }
++    for (u32 index = 0; index < (guided ? 2u : 0u); index++)
++    {
++        ld_dlss_barrier(&barriers[backCount++], guidesFrom[index], read, D3D12_RESOURCE_STATE_RENDER_TARGET);
++    }
++    g.list->lpVtbl->ResourceBarrier(g.list, backCount, barriers);
+     ld_dlss_dump(depth, constants);
+ 
+     /* This frame is the next one's "before". */
+@@ -2312,6 +2439,12 @@
+     QueryPerformanceCounter(&ended);
+     dlss->statTicks += (u64)(ended.QuadPart - began.QuadPart);
+     ld_dlss_log_statistics();
++    if (!upscaled && dlss->reconstructs)
++    {
++        dlss->reconstructRefused = 1;    /* DLSS's own upscaling takes over with the next present */
++        snprintf(dlss->reconstructStatus, sizeof(dlss->reconstructStatus), "Stopped: it failed while the game was running");
++        return 0;
++    }
+     if (!upscaled)
+     {
+         dlss->failed = 1;                /* from the next frame on as without it */
+@@ -2323,3 +2456,108 @@
+     dlss->resultGeneration = scene->last_write_generation;
+     return 1;
+ }
++
++/* ---------------------------------------------------------------------------
++ * Ray Reconstruction
++ * -----------------------------------------------------------------------*/
++
++/* Puts Ray Reconstruction in DLSS's place, or its own upscaling back. When the
++ * first cannot be made the other stays. Waits for the GPU. */
++static void ld_dlss_change(int reconstruct)
++{
++    ld_dlss_state* dlss = &g_ld_dlss;
++    const int highRange = ld_float_targets_active();
++    ld_flush(LD_FLUSH_PRESENT);
++    if (!g.ready)
++    {
++        return;
++    }
++    ID3D12PipelineState* pipeline =
++        !reconstruct || ld_dlss_make_guides() ? ld_dlss_compute_pipeline(k_ld_dlss_prepare_hlsl, dlss->shadeSource, reconstruct)
++                                              : NULL;
++    int made = pipeline && rsx_dlss_create(g.list, dlss->mode, g.dlss_w, g.dlss_h, dlss->outputWidth, dlss->outputHeight,
++                                           highRange, reconstruct);
++    if (made)
++    {
++        ld_dlss_release(dlss->preparePipeline);
++        dlss->preparePipeline = pipeline;
++        dlss->reconstructs = reconstruct;
++    }
++    else
++    {
++        ld_dlss_release(pipeline);
++        if (reconstruct)
++        {
++            dlss->reconstructRefused = 1;
++            snprintf(dlss->reconstructStatus, sizeof(dlss->reconstructStatus),
++                     "Not available: it could not be set up for %ux%u", dlss->outputWidth, dlss->outputHeight);
++            made = rsx_dlss_create(g.list, dlss->mode, g.dlss_w, g.dlss_h, dlss->outputWidth, dlss->outputHeight, highRange, 0);
++        }
++    }
++    if (!dlss->reconstructs)
++    {
++        ld_dlss_release_guides();
++    }
++    if (!made)
++    {
++        dlss->failed = 1;
++        snprintf(dlss->status, sizeof(dlss->status), "Stopped: it could not be set up again");
++    }
++    dlss->startsOver = 1;
++}
++
++/* What is asked for now (rsx_live_draw_set_reconstruction). */
++static int ld_dlss_reconstruct_asked(void)
++{
++    static int forced = -2;
++    if (forced == -2)
++    {
++        const char* text = getenv("LD_RR");         /* 0 or 1, in place of the setting */
++        forced = text && *text ? atoi(text) : -1;
++    }
++    return (forced >= 0 ? forced : (int)InterlockedCompareExchange(&g_ld_requested_reconstruction, 0, 0)) != 0;
++}
++
++/* Once a present, before anything is drawn for it: whether it is to be Ray
++ * Reconstruction, as the settings ask and the card allows. */
++static void ld_dlss_turn(void)
++{
++    ld_dlss_state* dlss = &g_ld_dlss;
++    const int asked = ld_dlss_reconstruct_asked();
++    const int running = g.dlss_w && !dlss->failed;
++    const int light = ld_rt_on() && ld_rt_level();
++    char* status = dlss->reconstructStatus;
++    const size_t room = sizeof(dlss->reconstructStatus);
++    if (!asked)
++    {
++        dlss->reconstructRefused = 0;
++        snprintf(status, room, "Off");
++    }
++    else if (!dlss->reconstructRefused && !running)
++    {
++        snprintf(status, room, dlss->mode == RSX_DLSS_OFF
++                                   ? "Needs DLSS: choose Quality or another of its modes, then start the game again"
++                                   : "Needs DLSS, which is not running");
++    }
++    else if (!dlss->reconstructRefused && !light)
++    {
++        snprintf(status, room, "Needs ray traced light");
++    }
++    else if (!dlss->reconstructRefused)
++    {
++        char reason[160] = "";
++        dlss->reconstructRefused = !dlss->reconstructs && !rsx_dlss_reconstruct_available(reason, sizeof(reason));
++        snprintf(status, room, "%s%s", dlss->reconstructRefused ? "Not available: " : "On", reason);
++    }
++    const int wanted = asked && running && light && !dlss->reconstructRefused;
++    if (running && wanted != dlss->reconstructs)
++    {
++        ld_dlss_change(wanted);
++    }
++    static char logged[sizeof(dlss->reconstructStatus)] = "Off";
++    if (strcmp(logged, status) != 0)
++    {
++        snprintf(logged, sizeof(logged), "%s", status);
++        fprintf(stderr, "[dlss] Ray Reconstruction: %s\n", logged);
++    }
++}
+diff --git a/libs/video/rsx_live_draw_rt.h b/libs/video/rsx_live_draw_rt.h
+--- a/libs/video/rsx_live_draw_rt.h
++++ b/libs/video/rsx_live_draw_rt.h
+@@ -41,6 +41,8 @@
+ 
+ /* Descriptor tables ld_rt_take_step takes (zdepth_snapshot's). */
+ #define LD_RT_TABLES 1u
++/* ... and ld_rt_calm. */
++#define LD_RT_CALM_TABLES 1u
+ /* rootsig_x's parameters for the geometry shader. */
+ #define LD_RT_ROOT_CONSTANTS 5u
+ #define LD_RT_ROOT_CORNERS 6u
+@@ -53,8 +55,14 @@
+     ID3D12Resource* response;         /* RENDER_TARGET at rest */
+     ID3D12Resource* sun;              /* ... */
+     ID3D12Resource* normals;          /* ... */
+-    ID3D12Resource* lit;              /* the scene with its light; UNORDERED_ACCESS at rest */
++    ID3D12Resource* lit;              /* the scene with its light, then what ld_rt_calm makes; UNORDERED_ACCESS at rest */
+     ID3D12Resource* own;              /* what rsx_rtgi_frame.own says; UNORDERED_ACCESS at rest */
++    ID3D12Resource* noise;            /* rsx_rtgi_frame.noise, made when it is needed first; UNORDERED_ACCESS at rest */
++    int noiseFailed;
++    u32 noisePicture;                 /* ... of which g.dlss_picture, 0: none */
++    int calm;                         /* `lit` is ld_rt_calm's and in PIXEL_SHADER_RESOURCE: of surface calmOf as it was ... */
++    u32 calmOf;
++    u32 calmGeneration;               /* ... with this write count */
+ } ld_rt_images;
+ 
+ enum {
+@@ -125,6 +133,8 @@
+     char status[128];                 /* why it cannot be used */
+     int ready;
+     ID3DBlob* geometryShader;
++    ID3D12PipelineState* calmPipeline;        /* k_ld_rt_calm_hlsl, made when it is needed first */
++    int calmFailed;
+     ld_rt_images images[2];
+     u32 failedWidth, failedHeight;    /* there was no room for pictures of this size */
+     u32 failedAt;                     /* ... in this frame of g_ld_frames */
+@@ -178,6 +188,7 @@
+     float sun[3];                     /* the one that casts the shadows */
+     int shadows;                      /* the scene has the sun's shadows, people's too */
+     int lightRan;                     /* the last scene got its light: what is chosen for it is up to date */
++    int noisy;                        /* ... by one ray a pixel, occlusion and all (rsx_rtgi_frame.noisy) */
+     u32 built;                        /* ld_rt_state.scenes of the scene the structure is of */
+     float ambientNow[3];              /* `ambient` over the last frames, and the lights */
+     float sunsNow[2][3];
+@@ -294,6 +305,18 @@
+ static const char k_ld_rt_before_hlsl[] =
+     "static float3 _rt_lamp = 0.0;\n"
+     "static float4 _rt_surface = 0.0;\n";
++/* The scene without what one ray a pixel has put into it (rsx_rtgi_frame.noise,
++ * here in the place of `response`), by what ld_dlss_compute_pipeline declares. */
++static const char k_ld_rt_calm_hlsl[] =
++    "[numthreads(8, 8, 1)]\n"
++    "void main(uint3 id : SV_DispatchThreadID)\n"
++    "{\n"
++    "    if (all(id.xy < (uint2)renderSize.xy))\n"
++    "    {\n"
++    "        const float4 drawn = sceneColour[id.xy];\n"
++    "        linearColour[id.xy] = float4(max(drawn.rgb - 4.0 * (response[id.xy].rgb - 512.0 / 1023.0), 0.0), drawn.a);\n"
++    "    }\n"
++    "}\n";
+ /* Where the game leaves pixels out: the first run says which, with the game's
+  * own lights, and the others have no say in it. */
+ static const char k_ld_rt_holes_hlsl[] =
+@@ -1067,7 +1090,9 @@
+         ld_dlss_release(rt->images[set].normals);
+         ld_dlss_release(rt->images[set].lit);
+         ld_dlss_release(rt->images[set].own);
+-    }
++        ld_dlss_release(rt->images[set].noise);
++    }
++    ld_dlss_release(rt->calmPipeline);
+     memset(rt, 0, sizeof(*rt));
+     rsx_rtgi_stop();
+ }
+@@ -1083,8 +1108,9 @@
+ 
+ static void ld_rt_release_images(ld_rt_images* images)
+ {
+-    ID3D12Resource** textures[5] = {&images->response, &images->sun, &images->normals, &images->lit, &images->own};
+-    for (u32 index = 0; index < 5; index++)
++    ID3D12Resource** textures[6] = {&images->response, &images->sun, &images->normals, &images->lit, &images->own,
++                                    &images->noise};
++    for (u32 index = 0; index < 6; index++)
+     {
+         if (*textures[index])
+         {
+@@ -1093,6 +1119,9 @@
+         }
+     }
+     images->width = 0;
++    images->noiseFailed = 0;
++    images->noisePicture = 0;
++    images->calm = 0;
+ }
+ 
+ /* The pictures beside a scene of this size: made when there are none yet, in
+@@ -1138,6 +1167,10 @@
+     g.dev->lpVtbl->CreateRenderTargetView(g.dev, images->response, NULL, rtv_handle(RTV_RT_SCENE + set * 3u));
+     g.dev->lpVtbl->CreateRenderTargetView(g.dev, images->sun, NULL, rtv_handle(RTV_RT_SCENE + set * 3u + 1u));
+     srv_write(SRV_RT_OWN + set, images->own);
++    srv_write(SRV_RT_RESPONSE + set, images->response);
++    srv_write(SRV_RT_NORMALS + set, images->normals);
++    srv_write(SRV_RT_CALM + set, images->lit);
++    ld_dlss_uav_write(UAV_RT_CALM + set, images->lit);
+     g.dev->lpVtbl->CreateRenderTargetView(g.dev, images->normals, NULL, rtv_handle(RTV_RT_SCENE + set * 3u + 2u));
+     images->width = width;
+     images->height = height;
+@@ -1145,6 +1178,129 @@
+     images->usedAt = rt->scenes;
+     fprintf(stderr, "[rt] scene at %ux%u\n", width, height);
+     return (int)set;
++}
++
++/* Whether noise that goes into these images' scene can be taken out again. */
++static int ld_rt_noise_ready(u32 set)
++{
++    ld_rt_state* rt = &g_ld_rt;
++    ld_rt_images* images = &rt->images[set];
++    if (!images->noise && !images->noiseFailed)
++    {
++        images->noise = ld_dlss_texture(images->width, images->height, DXGI_FORMAT_R10G10B10A2_UNORM,
++                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                                        L"rt noise");
++        images->noiseFailed = !images->noise;
++        if (images->noise)
++        {
++            srv_write(SRV_RT_NOISE + set, images->noise);
++        }
++    }
++    if (!rt->calmPipeline && !rt->calmFailed)
++    {
++        rt->calmPipeline = ld_dlss_compute_pipeline(k_ld_rt_calm_hlsl, NULL, 0);
++        rt->calmFailed = !rt->calmPipeline;
++    }
++    return images->noise && rt->calmPipeline;
++}
++
++/* `lit` can be written again. */
++static void ld_rt_calm_ends(ld_rt_images* images)
++{
++    if (images->calm)
++    {
++        D3D12_RESOURCE_BARRIER barrier;
++        ld_dlss_barrier(&barrier, images->lit, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++        g.list->lpVtbl->ResourceBarrier(g.list, 1, &barrier);
++        images->calm = 0;
++    }
++}
++
++/* Whether the scene in surface `index` has the noise of one ray a pixel in it
++ * and it is known what that is: which of the images, + 1. */
++static u32 ld_rt_noise_in(u32 index)
++{
++    const surface_t* surface = &g.surfaces[index];
++    for (u32 set = 0; set < 2 && surface->noise_picture && surface->noise_picture == surface->dlss_picture; set++)
++    {
++        const ld_rt_images* images = &g_ld_rt.images[set];
++        if (images->width && images->noisePicture == surface->noise_picture && images->format == surface->fmt &&
++            images->width == ld_surface_x(surface, surface->w) && images->height == ld_surface_scaled(surface, surface->h))
++        {
++            return set + 1u;
++        }
++    }
++    return 0;
++}
++
++/* Surface `index` (in RENDER_TARGET, left there) as the probes' light would have
++ * lit it, if there is noise in it: the slot that has it, else 0. What was drawn
++ * over it since, glows and smoke, stays. Needs LD_RT_CALM_TABLES free descriptor
++ * tables; changes the list's descriptor heaps and compute state. */
++static u32 ld_rt_calm(u32 index)
++{
++    const u32 set = ld_rt_noise_in(index);
++    if (!set)
++    {
++        return 0;
++    }
++    ld_rt_images* images = &g_ld_rt.images[set - 1u];
++    const surface_t* surface = &g.surfaces[index];
++    const u32 slot = SRV_RT_CALM + set - 1u;
++    if (images->calm && images->calmOf == index && images->calmGeneration == surface->last_write_generation)
++    {
++        return slot;
++    }
++    ld_rt_calm_ends(images);
++    const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    const D3D12_RESOURCE_STATES write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++    const D3D12_RESOURCE_STATES target = D3D12_RESOURCE_STATE_RENDER_TARGET;
++    D3D12_RESOURCE_BARRIER barriers[3];
++    ld_dlss_barrier(&barriers[0], surface->tex, target, read);
++    ld_dlss_barrier(&barriers[1], images->noise, write, read);
++    g.list->lpVtbl->ResourceBarrier(g.list, 2, barriers);
++    u32 slots[SRV_TABLE_SIZE];
++    for (u32 slotIndex = 0; slotIndex < SRV_TABLE_SIZE; slotIndex++)
++    {
++        slots[slotIndex] = slotIndex < LD_DLSS_UAV_IN_TABLE ? SRV_WHITE : UAV_RT_CALM + set - 1u;
++    }
++    slots[0] = SRV_SURFACE_BASE + index;
++    slots[6] = SRV_RT_NOISE + set - 1u;
++    float constants[LD_DLSS_COMPUTE_CONSTANTS];
++    memset(constants, 0, sizeof(constants));
++    constants[16] = (float)images->width;
++    constants[17] = (float)images->height;
++    ld_dlss_dispatch(g_ld_rt.calmPipeline, slots, constants, images->width, images->height);
++    ld_dlss_barrier(&barriers[0], surface->tex, read, target);
++    ld_dlss_barrier(&barriers[1], images->noise, read, write);
++    ld_dlss_barrier(&barriers[2], images->lit, write, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    g.list->lpVtbl->ResourceBarrier(g.list, 3, barriers);
++    images->calm = 1;
++    images->calmOf = index;
++    images->calmGeneration = surface->last_write_generation;
++    return slot;
++}
++
++/* Right before a draw into `target` that reads `sources`: the first of them
++ * with noise in it (`source`) as ld_rt_calm makes it, in the slot this returns.
++ * Not where it goes from one scene buffer into another: that is its way to Ray
++ * Reconstruction; and not `finished`, which has been through that. */
++static u32 ld_rt_calm_source(u32 target, u32 finished, const u32* sources, u32 sourceCount, u32* source)
++{
++    if (!g.dlss_w || ld_surface_is_scene(g.surfaces[target].w, g.surfaces[target].h))
++    {
++        return 0;
++    }
++    for (u32 sourceIndex = 0; sourceIndex < sourceCount; sourceIndex++)
++    {
++        const u32 slot = sources[sourceIndex] == finished ? 0u : ld_rt_calm(sources[sourceIndex]);
++        if (slot)
++        {
++            *source = sources[sourceIndex];
++            return slot;
++        }
++    }
++    return 0;
+ }
+ 
+ static void ld_rt_forget_things(void)
+@@ -2416,6 +2572,8 @@
+     memcpy(frame.ambient, rt->ambientNow, sizeof(frame.ambient));
+     frame.view = (u32)ld_ao_option("LD_RTGI_VIEW", 0.0f);
+     frame.turn = ld_surface_dlss_sized(scene) ? g_ld_dlss.jitterPhase : 0u;      /* DLSS gathers the frames */
++    frame.noisy = light && ld_surface_dlss_sized(scene) && ld_dlss_takes_noise() && ld_rt_noise_ready(rt->images_at);
++    frame.noise = frame.noisy ? images->noise : NULL;
+     frame.width = width;
+     frame.height = height;
+     frame.depth = depth->snapshot;
+@@ -2438,6 +2596,7 @@
+     frame.output = images->lit;
+     frame.own = images->own;
+ 
++    ld_rt_calm_ends(images);
+     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     const D3D12_RESOURCE_STATES target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+     D3D12_RESOURCE_BARRIER barriers[10];
+@@ -2461,6 +2620,9 @@
+     rt->ready = 1;
+     const int done = rsx_rtgi_run(&frame);
+     const int lit = done == 2;
++    rt->noisy = lit && frame.noisy;
++    images->noisePicture = rt->noisy ? g.dlss_picture : 0u;
++    scene->noise_picture = images->noisePicture;
+     if (done)
+     {
+         rt->built = rt->scenes;
+@@ -2508,6 +2670,30 @@
+ static int ld_rt_lit_now(void)
+ {
+     return g_ld_rt.outcome == LD_AO_APPLIED;
++}
++
++/* Whether that light was by one ray a pixel: then it has what is close by in it. */
++static int ld_rt_noisy_now(u32 depthSlot)
++{
++    return ld_rt_stands(depthSlot) && ld_rt_lit_now() && g_ld_rt.noisy;
++}
++
++/* The response and the normals of the scene that is drawn at this size with
++ * depth buffer `depthSlot`, both in RENDER_TARGET; 0 when there are none. */
++static int ld_rt_guides(u32 depthSlot, u32 width, u32 height, u32 slots[2], ID3D12Resource* textures[2])
++{
++    const ld_rt_state* rt = &g_ld_rt;
++    const ld_rt_images* images = &rt->images[rt->images_at];
++    if (!ld_rt_on() || rt->frame != g_ld_frames || rt->depthSlot != depthSlot || !rt->surface || images->width != width ||
++        images->height != height)
++    {
++        return 0;
++    }
++    slots[0] = SRV_RT_RESPONSE + rt->images_at;
++    slots[1] = SRV_RT_NORMALS + rt->images_at;
++    textures[0] = images->response;
++    textures[1] = images->normals;
++    return 1;
+ }
+ 
+ static u32 ld_rt_own_slot(void)
+diff --git a/libs/video/rsx_rtgi.cpp b/libs/video/rsx_rtgi.cpp
+--- a/libs/video/rsx_rtgi.cpp
++++ b/libs/video/rsx_rtgi.cpp
+@@ -19,6 +19,7 @@
+ /* Made by dxc while building (ps3recomp/CMakeLists.txt): RTXGI's shaders and ours. */
+ #include "rtgi_blend_distance.h"
+ #include "rtgi_blend_irradiance.h"
++#include "rtgi_cells.h"
+ #include "rtgi_classify.h"
+ #include "rtgi_classify_reset.h"
+ #include "rtgi_light.h"
+@@ -48,12 +49,14 @@
+ 
+     /* Descriptors: the volumes' constants, each volume's textures (RTXGI sets
+      * its tables from the start of the heap, so they never move), our three
+-     * pictures, then what changes from run to run. */
++     * pictures, the light on the cells (to read and to write), then what changes
++     * from run to run. */
+     constexpr UINT kVolumeDescriptors = 12;
+     constexpr UINT kFirstVolume = 1;
+     constexpr UINT kPictures = kFirstVolume + kVolumes * kVolumeDescriptors;
+-    constexpr UINT kRunFirst = kPictures + 3;
+-    constexpr UINT kLightDescriptors = 7;       /* depth, scene, response, normals, sunlight, output, own */
++    constexpr UINT kCells = kPictures + 3;
++    constexpr UINT kRunFirst = kCells + 2;
++    constexpr UINT kLightDescriptors = 8;       /* depth, scene, response, normals, sunlight, output, own, noise */
+     constexpr UINT kRunDescriptors = 2 * kLightDescriptors;     /* ... and as many for the occlusion */
+     constexpr UINT kDescriptors = kRunFirst + kBanks * kRunsPerBank * kRunDescriptors;
+ 
+@@ -81,6 +84,8 @@
+         float sunWidth;
+         float plantAnswer[3];
+         uint32_t sunRays;
++        uint32_t noisy;
++        uint32_t number;
+     };
+     constexpr UINT kConstantsBytes = 256;
+     static_assert(sizeof(Constants) <= kConstantsBytes, "the constants have outgrown their place");
+@@ -113,11 +118,13 @@
+         ComPtr<ID3D12DescriptorHeap> heap;
+         UINT step = 0;
+         ComPtr<ID3D12RootSignature> signature;
++        ComPtr<ID3D12PipelineState> cells;
+         ComPtr<ID3D12PipelineState> trace;
+         ComPtr<ID3D12PipelineState> light;
+         ComPtr<ID3D12PipelineState> occlude;
+         ComPtr<ID3D12Resource> corners;
+         ComPtr<ID3D12Resource> pictures[3];
++        ComPtr<ID3D12Resource> cellsAround;         /* NON_PIXEL_SHADER_RESOURCE at rest */
+         ComPtr<ID3D12Resource> upload;
+         uint8_t* mapped = nullptr;
+         ComPtr<ID3D12Resource> volumeConstants;
+@@ -199,7 +206,7 @@
+ 
+     bool makeSignature()
+     {
+-        D3D12_DESCRIPTOR_RANGE fixed[1 + kVolumes] = {};
++        D3D12_DESCRIPTOR_RANGE fixed[2 + kVolumes] = {};
+         for (D3D12_DESCRIPTOR_RANGE& range : fixed)
+         {
+             range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+@@ -213,6 +220,9 @@
+             fixed[1 + volume].BaseShaderRegister = 7 + 3 * volume;
+             fixed[1 + volume].OffsetInDescriptorsFromTableStart = kFirstVolume + volume * kVolumeDescriptors + 7;
+         }
++        fixed[1 + kVolumes].NumDescriptors = 1;         /* t21: the light on the cells */
++        fixed[1 + kVolumes].BaseShaderRegister = 7 + 3 * kVolumes + 5;
++        fixed[1 + kVolumes].OffsetInDescriptorsFromTableStart = kCells;
+         D3D12_DESCRIPTOR_RANGE rays = {};
+         rays.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+         rays.NumDescriptors = 1;
+@@ -221,21 +231,21 @@
+         scene[0].NumDescriptors = 5;
+         scene[0].BaseShaderRegister = 7 + 3 * kVolumes;
+         scene[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+-        scene[1].NumDescriptors = 2;
++        scene[1].NumDescriptors = 3;
+         scene[1].BaseShaderRegister = 1;
+         scene[1].OffsetInDescriptorsFromTableStart = 5;
+         D3D12_ROOT_PARAMETER parameters[9] = {};
+         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+         parameters[1].Constants.ShaderRegister = 1;
+-        parameters[1].Constants.Num32BitValues = 5;     /* RtgiPass or Occlusion */
++        parameters[1].Constants.Num32BitValues = 5;     /* RtgiCells, RtgiPass or Occlusion */
+         for (UINT index = 0; index < 4; index++)        /* t0-t3: structure, volumes, pieces, corners */
+         {
+             parameters[2 + index].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+             parameters[2 + index].Descriptor.ShaderRegister = index;
+         }
+         parameters[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+-        parameters[6].DescriptorTable = {1 + kVolumes, fixed};
++        parameters[6].DescriptorTable = {2 + kVolumes, fixed};
+         parameters[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+         parameters[7].DescriptorTable = {1, &rays};
+         parameters[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+@@ -300,6 +310,17 @@
+                                                                                          : L"rtgi cell sunlight");
+             state->device->CreateShaderResourceView(state->pictures[index].Get(), nullptr, descriptor(kPictures + index));
+         }
++        D3D12_RESOURCE_DESC description = state->pictures[1]->GetDesc();
++        description.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++        if (FAILED(state->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
++                                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
++                                                          IID_PPV_ARGS(&state->cellsAround))))
++        {
++            return false;
++        }
++        state->cellsAround->SetName(L"rtgi light on the cells");
++        state->device->CreateShaderResourceView(state->cellsAround.Get(), nullptr, descriptor(kCells));
++        state->device->CreateUnorderedAccessView(state->cellsAround.Get(), nullptr, nullptr, descriptor(kCells + 1));
+         return true;
+     }
+ 
+@@ -636,7 +657,8 @@
+         rsx_rtgi_stop();
+         return explain(reason, reasonSize, "no room on the graphics card");
+     }
+-    if (!makeSignature() || !(state->trace = makePipeline(g_rtgi_trace, sizeof(g_rtgi_trace))) ||
++    if (!makeSignature() || !(state->cells = makePipeline(g_rtgi_cells, sizeof(g_rtgi_cells))) ||
++        !(state->trace = makePipeline(g_rtgi_trace, sizeof(g_rtgi_trace))) ||
+         !(state->light = makePipeline(g_rtgi_light, sizeof(g_rtgi_light))) ||
+         !(state->occlude = makePipeline(g_rtgi_occlude, sizeof(g_rtgi_occlude))) || !makeVolumes())
+     {
+@@ -737,6 +759,8 @@
+     constants.sunReach = frame->sunReach;
+     constants.sunWidth = frame->sunWidth;
+     constants.sunRays = frame->sunRays;
++    constants.noisy = frame->noisy && frame->noise ? 1u : 0u;
++    constants.number = frame->number;
+     std::memcpy(constants.plantSun, frame->plantSun, sizeof(constants.plantSun));
+     std::memcpy(constants.plantAnswer, frame->plantAnswer, sizeof(constants.plantAnswer));
+     std::memcpy(upload, &constants, sizeof(constants));
+@@ -844,6 +868,38 @@
+         list->SetComputeRootShaderResourceView(5, state->corners->GetGPUVirtualAddress());
+         list->SetComputeRootDescriptorTable(6, table(0));
+     };
++    /* What the probes know of the light on the triangles, for the rays that meet them. */
++    const auto lightCells = [&]
++    {
++        uint32_t keptEnd = 0;
++        uint32_t movingEnd = RSX_RTGI_KEPT_CELLS;
++        for (uint32_t index = 0; index < frame->keptCount; index++)
++        {
++            keptEnd = std::max(keptEnd, frame->kept[index].first + frame->kept[index].count);
++        }
++        for (uint32_t index = 0; index < frame->movingCount; index++)
++        {
++            movingEnd = std::max(movingEnd, frame->moving[index].first + frame->moving[index].count);
++        }
++        turn(list.Get(), state->cellsAround.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++        bind(state->cells.Get());
++        list->SetComputeRootDescriptorTable(7, table(kCells + 1));
++        const uint32_t ranges[2][2] = {{0, keptEnd}, {RSX_RTGI_KEPT_CELLS, movingEnd}};
++        for (const uint32_t (&range)[2] : ranges)
++        {
++            const uint32_t rows = (range[1] - range[0] + RSX_RTGI_CELLS_ACROSS - 1) / RSX_RTGI_CELLS_ACROSS;
++            if (rows)
++            {
++                const uint32_t pass[2] = {range[0] / RSX_RTGI_CELLS_ACROSS, range[1]};
++                list->SetComputeRoot32BitConstants(1, 2, pass, 0);
++                list->Dispatch(RSX_RTGI_CELLS_ACROSS * RSX_RTGI_CELL / 8, (rows * RSX_RTGI_CELL + 7) / 8, 1);
++            }
++        }
++        turn(list.Get(), state->cellsAround.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    };
++    lightCells();
+     bind(state->trace.Get());
+     rtxgi::d3d12::DDGIVolume* volumes[kVolumes];
+     for (UINT index = 0; index < kVolumes; index++)
+@@ -854,8 +910,8 @@
+         uint32_t deep = 0;
+         volumes[index]->GetRayDispatchDimensions(across, down, deep);
+         /* It has just started over, or did in the last frame. */
+-        const uint32_t pass[4] = {index, state->age[index] == 1u ? 1u : 0u, state->age[index] == 2u ? 1u : 0u, 0};
+-        list->SetComputeRoot32BitConstants(1, 4, pass, 0);
++        const uint32_t pass[3] = {index, state->age[index] == 1u ? 1u : 0u, state->age[index] == 2u ? 1u : 0u};
++        list->SetComputeRoot32BitConstants(1, 3, pass, 0);
+         list->SetComputeRootDescriptorTable(7, table(kFirstVolume + index * kVolumeDescriptors));
+         list->Dispatch((across + 7) / 8, (down + 7) / 8, deep);
+     }
+@@ -888,6 +944,10 @@
+     {
+         volume->TransitionResources(list.Get(), rtxgi::d3d12::EDDGIExecutionStage::PRE_GATHER_CS);
+     }
++    if (std::any_of(state->age, state->age + kVolumes, [](uint32_t age) { return age <= 2u; }))
++    {
++        lightCells();                       /* before, they knew nothing */
++    }
+     stamp(list.Get(), timing, bank, 3);
+ 
+     /* The scene. */
+@@ -899,6 +959,10 @@
+     }
+     state->device->CreateUnorderedAccessView(frame->output, nullptr, nullptr, descriptor(runAt + 5));
+     state->device->CreateUnorderedAccessView(frame->own, nullptr, nullptr, descriptor(runAt + 6));
++    D3D12_UNORDERED_ACCESS_VIEW_DESC nowhere = {};
++    nowhere.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
++    nowhere.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
++    state->device->CreateUnorderedAccessView(frame->noise, nullptr, frame->noise ? nullptr : &nowhere, descriptor(runAt + 7));
+     bind(state->light.Get());
+     list->SetComputeRootDescriptorTable(8, table(runAt));
+     list->Dispatch((frame->width + 7) / 8, (frame->height + 7) / 8, 1);
+@@ -939,6 +1003,7 @@
+     nowhere.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+     state->device->CreateUnorderedAccessView(occlusion->term, nullptr, nullptr, descriptor(at + 5));
+     state->device->CreateUnorderedAccessView(nullptr, nullptr, &nowhere, descriptor(at + 6));
++    state->device->CreateUnorderedAccessView(nullptr, nullptr, &nowhere, descriptor(at + 7));
+     ID3D12DescriptorHeap* heaps[] = {state->heap.Get()};
+     list->SetDescriptorHeaps(1, heaps);
+     list->SetComputeRootSignature(state->signature.Get());
+diff --git a/libs/video/rsx_rtgi.h b/libs/video/rsx_rtgi.h
+--- a/libs/video/rsx_rtgi.h
++++ b/libs/video/rsx_rtgi.h
+@@ -94,7 +94,9 @@
+     uint32_t view;                  /* diagnostics, 0: none; 1 the traced light, 2 the response, 3 the normals, 4 what
+                                      * changes, 5 the scene as the rays see it, 6 the kinds, 7 the sun that is left */
+     uint32_t turn;                  /* another number every frame where something gathers the frames, else 0 */
+-    /* All as large as the scene, all in NON_PIXEL_SHADER_RESOURCE but `output` and `own`: UNORDERED_ACCESS. */
++    int noisy;                      /* one ray a pixel for the light from everywhere and one for the sun, and the scene as
++                                     * they make it: right only as the mean of many frames (DLSS Ray Reconstruction) */
++    /* All as large as the scene, all in NON_PIXEL_SHADER_RESOURCE but the last three: UNORDERED_ACCESS. */
+     struct ID3D12Resource* depth;   /* R32_FLOAT */
+     struct ID3D12Resource* scene;
+     struct ID3D12Resource* response;
+@@ -104,6 +106,9 @@
+     struct ID3D12Resource* own;     /* R16G16_FLOAT, for rsx_rtgi_occlude and what comes after it: how bright the traced
+                                      * light is on a pixel, as light adds up (0: not known), and how much of the pixel's
+                                      * colour is not from the sun, whose shadows are traced */
++    struct ID3D12Resource* noise;   /* R10G10B10A2_UNORM, only with `noisy`, else NULL: what `output` has more than it would
++                                     * have by the probes' light, / 4 + 512 / 1023. Without it the noise is gone, but for
++                                     * the soft edges of the sun's shadows */
+ } rsx_rtgi_frame;
+ 
+ /* 1 when this card can do it; otherwise `reason` says why not. Makes nothing. */
+diff --git a/libs/video/rsx_rtgi_cells.hlsl b/libs/video/rsx_rtgi_cells.hlsl
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_rtgi_cells.hlsl
+@@ -0,0 +1,39 @@
++/* The probes' light on every triangle, once in a frame: what a ray meets is lit
++ * by it (leaving in rsx_rtgi_shared.hlsli), and there are many more rays than
++ * triangles. */
++#include "rsx_rtgi_shared.hlsli"
++
++cbuffer RtgiCells : register(b1)
++{
++    uint firstRow;                  /* of cells */
++    uint cellsEnd;                  /* the first cell behind them */
++};
++RWTexture2D<float4> light : register(u0);
++
++[numthreads(8, 8, 1)]
++void main(uint3 id : SV_DispatchThreadID)
++{
++    const uint2 texel = uint2(id.x, id.y + firstRow * CELL);
++    const uint cell = texel.y / CELL * CELLS_ACROSS + texel.x / CELL;
++    if (cell >= cellsEnd)
++    {
++        return;
++    }
++    uint2 place = texel % CELL;
++    const bool behind = place.x + place.y >= CELL;      /* see aroundTexel */
++    const uint edge = behind ? CELL - 1u : CELL;
++    place = behind ? CELL - 1u - place : place;
++    /* Of a texel at the long side only one half lies on the triangle. */
++    const float2 corner = ((float2)place + (place.x + place.y + 1u == edge ? 1.0 / 3.0 : 0.5)) / (float)edge;
++    const float3 first = asfloat(corners.Load3(cell * 48u));
++    const float3 across = asfloat(corners.Load3(cell * 48u + 16u)) - first;
++    const float3 down = asfloat(corners.Load3(cell * 48u + 32u)) - first;
++    float3 normal = cross(across, down);
++    if (!(dot(normal, normal) > 1.0e-12))
++    {
++        return;                     /* nothing that a ray could meet */
++    }
++    normal = behind ? -normalize(normal) : normalize(normal);
++    const float4 around = lightAt(first + corner.x * across + corner.y * down, normal, -normal);
++    light[texel] = float4(0.5 * lerp(ambient, toGame(around.rgb / max(around.a, 1.0e-3)), around.a), 1.0);
++}
+diff --git a/libs/video/rsx_rtgi_light.hlsl b/libs/video/rsx_rtgi_light.hlsl
+--- a/libs/video/rsx_rtgi_light.hlsl
++++ b/libs/video/rsx_rtgi_light.hlsl
+@@ -11,6 +11,7 @@
+ Texture2D<float3> sunlight : register(t20);
+ RWTexture2D<float4> output : register(u1);
+ RWTexture2D<float2> own : register(u2);     /* see rsx_rtgi_frame.own */
++RWTexture2D<unorm float4> noise : register(u3);     /* ... and .noise */
+ 
+ /* How much of the sun does not get to a place, by `rays` rays to it. It is a
+  * disc, so a shadow's edge gets softer with the distance to what casts it. */
+@@ -18,8 +19,9 @@
+ {
+     const float3 side = normalize(cross(sun, abs(sun.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+     const float3 over = cross(sun, side);
+-    const float turned = pattern(pixel, 0.0);
+-    const float outward = pattern(pixel.yx, 47.0);      /* a shift alone would leave it tied to the other */
++    const float3 luck = chance(pixel, 0u);
++    const float turned = noisy ? luck.x : pattern(pixel, 0.0);
++    const float outward = noisy ? luck.y : pattern(pixel.yx, 47.0);     /* a shift alone would leave it tied to the other */
+     float lost = 0.0;
+     for (uint index = 0; index < rays; index++)
+     {
+@@ -28,6 +30,89 @@
+         lost += shaded(from, normalize(sun + wide * (cos(angle) * side + sin(angle) * over)), least);
+     }
+     return lost / rays;
++}
++
++/* The surface itself, from the two nearest neighbours in depth. */
++float3 flatOf(uint2 pixel, float depth, float3 place, float3 direction)
++{
++    const bool2 first = pixel == 0u;
++    const bool2 last = pixel + 1u >= (uint2)size;
++    const float left = first.x ? 1.0e6 : sceneDepth[pixel - uint2(1, 0)].x;
++    const float right = last.x ? 1.0e6 : sceneDepth[pixel + uint2(1, 0)].x;
++    const float above = first.y ? 1.0e6 : sceneDepth[pixel - uint2(0, 1)].x;
++    const float below = last.y ? 1.0e6 : sceneDepth[pixel + uint2(0, 1)].x;
++    const float3 across = abs(left - depth) < abs(right - depth) ? place - placeOf(pixel - uint2(1, 0), left)
++                                                                 : placeOf(pixel + uint2(1, 0), right) - place;
++    const float3 down = abs(above - depth) < abs(below - depth) ? place - placeOf(pixel - uint2(0, 1), above)
++                                                                : placeOf(pixel + uint2(0, 1), below) - place;
++    float3 normal = cross(across, down);
++    normal *= dot(normal, direction) > 0.0 ? -1.0 : 1.0;
++    return dot(normal, normal) > 1.0e-12 ? normalize(normal) : -direction;
++}
++
++/* A pixel's colour, in the game's numbers, in so much `light` from everywhere
++ * (as light adds up). `left`: what it has without the sun it has lost, in the
++ * game's one ambient colour. `known`: how much of the light is known. */
++float3 shown(uint kind, float3 left, float3 surface, float known, float3 light)
++{
++    const float3 found = toGame(light);
++    /* More than the game's own light comes softly: the game adds light up as
++     * the display shows it, where a little more is a lot. */
++    const float3 traced = min(found, ambient + max(found - ambient, 0.0) / (1.0 + 1.25 * max(found - ambient, 0.0)));
++    float3 change = 0.0;
++    if (kind == 1u)
++    {
++        /* Less light never takes more than most of what is there: some plants
++         * are drawn with less than none of the ambient colour, as a trick. */
++        change = max(2.0 * known * surface * (traced - ambient), -0.7 * left);
++        /* Without the game's coloured ambient light green leaves would turn
++         * purple: what gets darker keeps most of its hue. Not at once where
++         * the two are the same, or a line would be seen there. */
++        const float3 weights = float3(0.2126, 0.7152, 0.0722);
++        const float factor = dot(left + change, weights) / max(dot(left, weights), 1.0e-4);
++        change = lerp(change, left * (factor - 1.0), 0.7 * (1.0 - smoothstep(0.9, 1.1, factor)));
++    }
++    else if (kind == 2u)
++    {
++        /* People's lights are not the place's. Half of them follow it. */
++        change = 0.5 * known * left * (clamp((traced + 0.1) / (ambient + 0.1), 0.4, 1.8) - 1.0);
++    }
++    return left + change;
++}
++
++/* The light that comes to a place along one way. Chance picks it as light counts
++ * on a surface, so the mean of many is all the light there is: round corners, off
++ * bright walls, past leaves. `about`: what the probes say of it; `sure`: they do
++ * say something. `keeps`: what is close by leaves of a light nobody knows the way
++ * of (the game's lamps cast no shadows), as in rsx_rtgi_occlude.hlsl. */
++float3 oneWay(uint2 pixel, uint which, float3 from, float3 normal, float3 flat, float3 about, bool sure, out float keeps)
++{
++    const float3 counts = float3(0.2126, 0.7152, 0.0722);
++    const float3 luck = chance(pixel, which);
++    const float3 side = normalize(cross(normal, abs(normal.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
++    const float angle = 6.2831853 * luck.y;
++    float3 to = normal * sqrt(1.0 - luck.x) + sqrt(luck.x) * (cos(angle) * side + sin(angle) * cross(normal, side));
++    /* A shape of few triangles is shaded rounder than it is: not into it. */
++    const float above = dot(to, flat);
++    to = above < 0.02 ? normalize(to + (0.02 - 2.0 * min(above, 0.0)) * flat) : to;
++    keeps = 1.0;
++    Hit hit;
++    if (!castRay(from, to, farthest, hit))
++    {
++        return toLight(ambient);
++    }
++    /* Cards with holes are seen from both sides. People's own lights shine on nothing but them. */
++    const bool front = hit.front || (hit.flags & (HOLES | LEAVES));
++    const bool person = round(cellResponse[cellTexel(hit.cell, hit.corner)].a * 3.0) == 2.0;
++    float3 light = !front ? 0.0 : person ? 0.2 * about : leaving(hit, from, to);
++    /* Something small and very bright, seldom met, would leave single bright
++     * pixels, and something in a colour the place has little of coloured ones. */
++    const float all = max(dot(about, counts), 0.01);
++    const float bright = dot(light, counts);
++    light *= bright > 8.0 * all ? 8.0 * all / bright : 1.0;
++    light = min(light, 16.0 * max(about, 0.25 * all));
++    keeps = lerp(1.0, !front ? 0.0 : sure ? min(dot(light, counts) / all, 3.0) : 0.35, saturate((16.0 - hit.distance) / 10.0));
++    return light;
+ }
+ 
+ /* How much of the sun every pixel of a group has lost, -1: none shines there;
+@@ -42,7 +127,7 @@
+     const float depth = all(pixel < (uint2)size) ? sceneDepth[pixel].x : 1.0;
+     const float4 answer = response[pixel];
+     const uint kind = (uint)round(answer.a * 3.0);
+-    const bool changes = depth < 1.0 && (kind || view);
++    const bool changes = depth < 1.0 && (kind || view || noisy);
+     float3 place = 0.0;
+     float3 direction = 0.0;
+     float3 normal = 0.0;
+@@ -53,19 +138,7 @@
+         normal = normals[pixel].xyz * 2.0 - 1.0;
+         if (normals[pixel].a < 0.5)
+         {
+-            /* Not known: from the two nearest neighbours in depth. */
+-            const bool2 first = pixel == 0u;
+-            const bool2 last = pixel + 1u >= (uint2)size;
+-            const float left = first.x ? 1.0e6 : sceneDepth[pixel - uint2(1, 0)].x;
+-            const float right = last.x ? 1.0e6 : sceneDepth[pixel + uint2(1, 0)].x;
+-            const float above = first.y ? 1.0e6 : sceneDepth[pixel - uint2(0, 1)].x;
+-            const float below = last.y ? 1.0e6 : sceneDepth[pixel + uint2(0, 1)].x;
+-            const float3 across = abs(left - depth) < abs(right - depth) ? place - placeOf(pixel - uint2(1, 0), left)
+-                                                                         : placeOf(pixel + uint2(1, 0), right) - place;
+-            const float3 down = abs(above - depth) < abs(below - depth) ? place - placeOf(pixel - uint2(0, 1), above)
+-                                                                        : placeOf(pixel + uint2(0, 1), below) - place;
+-            normal = cross(across, down);
+-            normal *= dot(normal, direction) > 0.0 ? -1.0 : 1.0;
++            normal = flatOf(pixel, depth, place, direction);    /* not known */
+         }
+         normal = dot(normal, normal) > 1.0e-12 ? normalize(normal) : -direction;
+     }
+@@ -89,7 +162,7 @@
+     float lost = sunny ? sunLost(pixel, above, least, 1u) : -1.0;
+     groupLost[inGroup] = float2(lost, away);
+     GroupMemoryBarrierWithGroupSync();
+-    if (sunny)
++    if (sunny && !noisy)
+     {
+         float low = 1.0;
+         float high = 0.0;
+@@ -133,35 +206,46 @@
+     lost = max(lost, 0.0);
+ 
+     float3 colour = drawn.rgb;
++    float3 calm = drawn.rgb;        /* the same by the probes' light alone */
+     float2 part = float2(0.0, 1.0);
+     if (changes)
+     {
+         const float4 around = lightAt(place, normal, direction);
+-        const float3 found = toGame(around.rgb / max(around.a, 1.0e-3));
+-        /* More than the game's own light comes softly: the game adds light up as
+-         * the display shows it, where a little more is a lot. */
+-        const float3 traced = min(found, ambient + max(found - ambient, 0.0) / (1.0 + 1.25 * max(found - ambient, 0.0)));
++        const float3 about = around.rgb / max(around.a, 1.0e-3);
++        const float3 counts = float3(0.2126, 0.7152, 0.0722);
+         const float3 left = max(drawn.rgb - near * lost * shine, 0.0);
+-        float3 change = 0.0;
+-        if (kind == 1u)
+-        {
+-            /* Less light never takes more than most of what is there: some plants
+-             * are drawn with less than none of the ambient colour, as a trick. */
+-            change = max(2.0 * near * around.a * surface * (traced - ambient), -0.7 * left);
+-            /* Without the game's coloured ambient light green leaves would turn
+-             * purple: what gets darker keeps most of its hue. Not at once where
+-             * the two are the same, or a line would be seen there. */
+-            const float3 weights = float3(0.2126, 0.7152, 0.0722);
+-            const float factor = dot(left + change, weights) / max(dot(left, weights), 1.0e-4);
+-            change = lerp(change, left * (factor - 1.0), 0.7 * (1.0 - smoothstep(0.9, 1.1, factor)));
+-        }
+-        else if (kind == 2u)
+-        {
+-            /* People's lights are not the place's. Half of them follow it. */
+-            change = 0.5 * near * around.a * left * (clamp((traced + 0.1) / (ambient + 0.1), 0.4, 1.8) - 1.0);
+-        }
+-        colour = left + change;
+-        const float3 counts = float3(0.2126, 0.7152, 0.0722);
++        colour = shown(kind, left, surface, near * around.a, about);
++        calm = colour;
++        if (noisy && near > 0.0)
++        {
++            /* One way's light in place of the probes'. The game adds its lights up
++             * as a display shows them, and what comes after this gathers them as
++             * light adds up: the mean is right only for something that goes evenly
++             * with the light. So it is a straight line, through what the probes'
++             * light gives and a quarter of it. */
++            const bool sure = around.a > 0.05;
++            const float3 smooth = max(about, max(0.05 * toLight(ambient), max(0.1 * dot(about, counts), 1.0e-4)));
++            /* A blade of grass is taken for something that faces up. Started above
++             * it the ray would still be in its plane, and meet it. */
++            const float3 flat = flatOf(pixel, depth, place, direction);
++            const float3 from = place + flat * max(0.1, 0.001 * away);
++            float keeps;
++            const float3 light = oneWay(pixel, 1u, from, normal, flat, smooth, sure, keeps);
++            float3 made = toLight(colour);
++            if (kind == 1u && sure)
++            {
++                const float3 here = toLight(shown(kind, left, surface, near * around.a, smooth));
++                made = here + (light / smooth - 1.0) / 0.75 *
++                                  (here - toLight(shown(kind, left, surface, near * around.a, 0.25 * smooth)));
++            }
++            /* What is neither from the sun nor from everywhere is from lamps, or
++             * people's own; what is more than any lamp would make of the surface
++             * it has of itself: a lit window, water. Nothing close by takes that away. */
++            const float3 known = kind == 1u ? (1.0 - near * lost) * shine + max(2.0 * surface * ambient + colour - left, 0.0) : 0.0;
++            const float lamps = saturate(min(dot(colour - known, counts), 8.0 * dot(surface, counts)) / max(dot(colour, counts), 1.0e-4));
++            made *= 1.0 + lamps * saturate((1200.0 - away) / 1000.0) * (keeps - 1.0);
++            colour = toGame(made);
++        }
+         part.x = kind != 3u && around.a > 0.05 ? dot(around.rgb / around.a, counts) : 0.0;
+         if (sunny && kind == 1u)
+         {
+@@ -170,7 +254,7 @@
+         }
+         if (view == 1u)
+         {
+-            colour = 0.5 * traced;
++            colour = 0.5 * toGame(about);
+         }
+         else if (view == 2u)
+         {
+@@ -182,7 +266,7 @@
+         }
+         else if (view == 4u)
+         {
+-            colour = 0.25 + change;
++            colour = 0.25 + colour - left;
+         }
+         else if (view == 5u)
+         {
+@@ -203,4 +287,8 @@
+     }
+     output[pixel] = float4(colour, drawn.a);
+     own[pixel] = part;
+-}
++    if (noisy)
++    {
++        noise[pixel] = float4(saturate(0.25 * (colour - calm) + 512.0 / 1023.0), 1.0);
++    }
++}
+diff --git a/libs/video/rsx_rtgi_rays.hlsli b/libs/video/rsx_rtgi_rays.hlsli
+--- a/libs/video/rsx_rtgi_rays.hlsli
++++ b/libs/video/rsx_rtgi_rays.hlsli
+@@ -33,6 +33,8 @@
+     float sunWidth;
+     float3 plantAnswer;             /* ... and how it answers to light */
+     uint sunRays;
++    uint noisy;                     /* 1: see rsx_rtgi_frame.noisy */
++    uint number;                    /* of the frame */
+ };
+ RaytracingAccelerationStructure structure : register(t0);
+ StructuredBuffer<uint4> pieces : register(t2);      /* the first cell, flags; MAX_PIECES for each instance */
+@@ -115,3 +117,20 @@
+     }
+     return 1.0 - through;
+ }
++
++/* Three numbers from 0 to 1 that have nothing to do with those of another
++ * pixel, another frame or another `which`: a pattern would stay in what Ray
++ * Reconstruction makes. (PCG in three dimensions: Jarzynski and Olano, "Hash
++ * Functions for GPU Rendering".) */
++float3 chance(uint2 pixel, uint which)
++{
++    uint3 v = uint3(pixel.x | pixel.y << 16, number, which) * 1664525u + 1013904223u;
++    v.x += v.y * v.z;
++    v.y += v.z * v.x;
++    v.z += v.x * v.y;
++    v ^= v >> 16u;
++    v.x += v.y * v.z;
++    v.y += v.z * v.x;
++    v.z += v.x * v.y;
++    return (float3)(v >> 8u) / 16777216.0;
++}
+diff --git a/libs/video/rsx_rtgi_shared.hlsli b/libs/video/rsx_rtgi_shared.hlsli
+--- a/libs/video/rsx_rtgi_shared.hlsli
++++ b/libs/video/rsx_rtgi_shared.hlsli
+@@ -1,15 +1,9 @@
+-/* What the two shaders of the traced light have in common (rsx_rtgi_trace.hlsl,
+- * rsx_rtgi_light.hlsl): the probes, and what leaves a place a ray has found. */
++/* What the shaders of the traced light have in common (rsx_rtgi_cells.hlsl,
++ * rsx_rtgi_trace.hlsl, rsx_rtgi_light.hlsl): the probes, and what leaves a place
++ * a ray has found. */
+ #include "ddgi/Irradiance.hlsl"     /* NVIDIA RTXGI-DDGI 1.3.7 */
+ #include "rsx_rtgi_rays.hlsli"
+ 
+-cbuffer RtgiPass : register(b1)
+-{
+-    uint volumeIndex;
+-    uint startsOver;                /* the volume is somewhere else since this frame */
+-    uint startedOver;               /* ... since the last one */
+-    uint unusedPass;
+-};
+ StructuredBuffer<DDGIVolumeDescGPUPacked> volumes : register(t1);
+ ByteAddressBuffer corners : register(t3);
+ Texture2DArray<float4> irradiance0 : register(t7);
+@@ -21,6 +15,9 @@
+ Texture2DArray<float4> irradiance2 : register(t13);
+ Texture2DArray<float4> distance2 : register(t14);
+ Texture2DArray<float4> data2 : register(t15);
++/* Half of the probes' light on each triangle, in the game's numbers; its ambient
++ * colour where they know nothing. */
++Texture2D<float3> cellAround : register(t21);
+ #define VOLUMES 3
+ 
+ /* The probes around a place: the mean light that falls on it from the side
+@@ -71,6 +68,17 @@
+         }
+     }
+     return float4(light, known);
++}
++
++/* Where the light on a place of a triangle is in cellAround: the cell's texels on
++ * the triangle for the side its normal points to, and the six past its long side,
++ * which have no use in the other pictures, for the back (`behind`). */
++uint2 aroundTexel(uint cell, float2 corner, bool behind)
++{
++    const uint edge = behind ? CELL - 1u : CELL;
++    uint2 place = min((uint2)(corner * (float)edge), edge - 1u);
++    place.x = min(place.x, edge - 1u - place.y);
++    return uint2(cell % CELLS_ACROSS, cell / CELLS_ACROSS) * CELL + (behind ? CELL - 1u - place : place);
+ }
+ 
+ struct Hit
+@@ -135,7 +143,8 @@
+     const uint at = hit.cell * 48u;
+     const float3 first = asfloat(corners.Load3(at));
+     float3 normal = cross(asfloat(corners.Load3(at + 16u)) - first, asfloat(corners.Load3(at + 32u)) - first);
+-    normal = normalize(dot(normal, direction) > 0.0 ? -normal : normal);
++    const bool behind = dot(normal, direction) > 0.0;
++    normal = normalize(behind ? -normal : normal);
+     const float kind = round(response.a * 3.0);
+     float3 game = seen.rgb;
+     if (sunReach > 0.0 && kind != 3.0)
+@@ -148,9 +157,8 @@
+     }
+     if (kind == 1.0)
+     {
+-        const float4 around = lightAt(from + direction * hit.distance, normal, direction);
+         /* Never all of it: light that comes back again and again must get less. */
+-        game += 2.0 * min(response.rgb, 0.225) * around.a * (toGame(around.rgb / max(around.a, 1.0e-3)) - ambient);
++        game += 2.0 * min(response.rgb, 0.225) * (2.0 * cellAround[aroundTexel(hit.cell, hit.corner, behind)] - ambient);
+     }
+     const float3 light = toLight(min(2.0 * game, brightest));
+     return any(isnan(light)) || any(isinf(light)) ? 0.0 : light;
+diff --git a/libs/video/rsx_rtgi_trace.hlsl b/libs/video/rsx_rtgi_trace.hlsl
+--- a/libs/video/rsx_rtgi_trace.hlsl
++++ b/libs/video/rsx_rtgi_trace.hlsl
+@@ -3,6 +3,12 @@
+  * sample shows the order of things). */
+ #include "rsx_rtgi_shared.hlsli"
+ 
++cbuffer RtgiPass : register(b1)
++{
++    uint volumeIndex;
++    uint startsOver;                /* the volume is somewhere else since this frame */
++    uint startedOver;               /* ... since the last one */
++};
+ RWTexture2DArray<float4> rays : register(u0);
+ 
+ [numthreads(8, 8, 1)]

@@ -292,6 +292,10 @@ void engineSettingsLoad()
         {
             settingsInstance.texturePackDir = value;
         }
+        else if (std::strcmp(key, "save_list") == 0)
+        {
+            settingsInstance.saveList = parseBool(value);
+        }
         else if (std::strcmp(key, "save_slot") == 0)
         {
             const int slot = std::atoi(value);
@@ -597,7 +601,9 @@ void engineSettingsSave()
     std::fprintf(file, "# Replacement textures (next start); folder empty = textures\\replace next to this file\n");
     std::fprintf(file, "texture_pack = %d\n", current.texturePack ? 1 : 0);
     std::fprintf(file, "texture_pack_dir = %s\n", current.texturePackDir.c_str());
-    std::fprintf(file, "# The save slot the game loads and saves (0-9999; choose it in the launcher)\n");
+    std::fprintf(file, "# Choose the save in the game, from a list like a PS3's: 1, or 0 for the save slot below only (next start)\n");
+    std::fprintf(file, "save_list = %d\n", current.saveList ? 1 : 0);
+    std::fprintf(file, "# The save slot the game loads and saves without that list (0-9999; choose it in the launcher)\n");
     std::fprintf(file, "save_slot = %d\n", current.saveSlot);
     std::fprintf(file, "# original (the game's two-tap blur) or smooth (next start)\n");
     std::fprintf(file, "depth_of_field = %s\n",

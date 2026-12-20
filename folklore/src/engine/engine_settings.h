@@ -149,6 +149,10 @@ struct EngineSettings
      * that is empty. Read when the renderer starts: next launch. */
     bool texturePack = false;
     std::string texturePackDir;
+    /* Where the save is chosen: in the game, from the list a PS3 shows when
+     * a game loads or saves (engine_save_dialog), or in the launcher, and the
+     * game then has only the save slot below. Read when the game starts. */
+    bool saveList = true;
     /* Save slot: which of the game's save directories (<title id>-SAVEDATA-
      * NNNN) it loads and saves, chosen in the launcher (engine_save_slots).
      * Read when the game starts. */

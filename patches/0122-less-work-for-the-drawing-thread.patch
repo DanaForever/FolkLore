@@ -1,0 +1,1540 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1924,6 +1924,122 @@
+     }
+ }
+ 
++/* A method header is about to be read, and everything before `ea` has been.
++ * Told now and then during a pass, not only after it: a guest held by the ring
++ * back-pressure (gcm_ring_make_room) waits for the drain to move past the
++ * commands it is about to overwrite, and a pass covers a whole frame. */
++static void gcm_count_header(u32 ea)
++{
++    static u32 untold = 0;
++    if (++untold >= 256u)
++    {
++        gcm_note_drained_position(ea);
++        untold = 0;
++    }
++}
++
++/* Whether plain headers may be read whole (gcm_fifo_plain_headers): the live
++ * renderer runs (where it could not start, an older backend draws from what
++ * rsx_process_method gets), nothing wants to see the words one by one, and
++ * guest memory may be read directly. GCM_FIFO_FAST=0: every word the general
++ * way. */
++static int gcm_fifo_fast(void)
++{
++    static int fast = -1;
++    if (fast < 0)
++    {
++        extern int vm_inline_ok;
++        static const char* const watchers[] = {
++            "TCONST_FIFO", "GCM_SUBCH7", "GCM_OBJDBG", "GCM_SUBCH_GATE", "GCM_VAL_WATCH", "RSX_LIVE_FEED_DBG",
++            /* rsx_process_method's */
++            "RSX_TRACE", "SEQ_DBG", "MVPDBG", "RTT_DUMP", "SURFDBG", "LOAD_DBG", "TCONST_DBG", "TCONST_ALL", "VDATA_DBG",
++            "PS3_MILESTONE_OUT",
++        };
++        const char* wanted = getenv("GCM_FIFO_FAST");
++        const char* verbose = getenv("PS3_VERBOSE");   /* the null backend's lines, from rsx_process_method */
++        fast = !(wanted && *wanted == '0') && vm_inline_ok && rsx_live_draw_enabled() && !rsx_draw_engine_enabled() &&
++               !(verbose && *verbose && *verbose != '0');
++        for (u32 index = 0; index < sizeof(watchers) / sizeof(*watchers); index++)
++        {
++            fast &= getenv(watchers[index]) == NULL;
++        }
++    }
++    return fast && rsx_live_draw_running();
++}
++
++static u32 gcm_fifo_word(const u32* word)
++{
++    const u8* bytes = (const u8*)word;
++    return ((u32)bytes[0] << 24) | ((u32)bytes[1] << 16) | ((u32)bytes[2] << 8) | bytes[3];
++}
++
++/* Reads method headers from s_fifo_getoff on for as long as they are plain
++ * ones, which nearly all of a frame's are: the renderer gets their words, and
++ * nobody else needs them. rsx_process_method used to decode every word once
++ * more, for a state that no one reads while the live renderer draws.
++ * Anything the walk itself acts on ends the run and goes the general way:
++ * jumps, calls, returns, flip words, semaphores, labels, references, reports,
++ * the other subchannels, a header across two pages of the IO table. Clears do
++ * too, because the window takes its colour from them. Returns whether there
++ * was any. (The idea is the inFAMOUS 2 port's, see rsx_dispatch_burst.) */
++static int gcm_fifo_plain_headers(u32 put, int* budget)
++{
++    extern u8* vm_base;
++    u32 at = s_fifo_getoff;
++    const u32 page = at >> 20;
++    const u32 ea = gcm_io2ea(at);
++    if (!ea)
++    {
++        return 0;
++    }
++    const u32 pageEa = ea - (at & 0xFFFFFu);
++    int any = 0;
++    for (;;)
++    {
++        const u32* words = (const u32*)(vm_base + pageEa + (at & 0xFFFFFu));
++        const u32 header = gcm_fifo_word(words);
++        const u32 type = header >> 29;
++        if ((type != 0u && type != 2u) || (header & 3u) || header == 0x00020000u)
++        {
++            break;
++        }
++        const u32 count = (header >> 18) & 0x7FFu;
++        const u32 method = header & 0x1FFCu;
++        if (count)
++        {
++            const u32 last = type == 0u ? method + (count - 1u) * 4u : method;
++            if (((header >> 13) & 7u) || last > 0x1FFCu || ((at + count * 4u) >> 20) != page ||
++                method == 0x64u || method == 0x68u || method == 0x6Cu ||
++                (method <= 0x0050u && last >= 0x0050u) || (method <= 0x01A8u && last >= 0x01A8u) ||
++                (method <= 0x1800u && last >= 0x1800u) || (method <= 0x1D94u && last >= 0x1D6Cu))
++            {
++                break;
++            }
++        }
++        /* As in the general walk. */
++        if (at < put)
++        {
++            s_last_ring_off = at + 4u;
++        }
++        s_tr_off[s_tr_i % GCM_TRACE_N] = at;
++        s_tr_w[s_tr_i % GCM_TRACE_N] = header;
++        s_tr_i++;
++        gcm_count_header(pageEa + (at & 0xFFFFFu));
++        any = 1;
++        if (count)
++        {
++            rsx_live_draw_burst(method, type == 0u, words + 1, count);
++        }
++        at += 4u + count * 4u;
++        s_fifo_getoff = at;
++        if (at == put || (at >> 20) != page || (*budget)-- <= 0)
++        {
++            break;
++        }
++    }
++    return any;
++}
++
+ static void gcm_rsx_process_fifo_unlocked(void)
+ {
+     { static unsigned _n = 0; static unsigned long long _t0 = 0;
+@@ -2040,15 +2156,13 @@
+      * short of `put` every tick is the signature of a FIFO that can never
+      * catch up, and the reason is the whole diagnosis. */
+     const char* why = "caught-up";
++    const int fast = gcm_fifo_fast();
+     while (s_fifo_getoff != put && budget-- > 0) {
++        if (fast && gcm_fifo_plain_headers(put, &budget)) continue;
+         u32 ea = gcm_io2ea(s_fifo_getoff);
+-        /* Publish progress during the pass as well as after it: a guest held
+-         * by the ring back-pressure (gcm_ring_make_room) is waiting for the
+-         * drain to move past the commands it is about to overwrite, and a
+-         * pass covers a whole frame. Everything before `ea` has been read. */
+-        if ((budget & 0x7FF) == 0 && ea)
++        if (ea)
+         {
+-            gcm_note_drained_position(ea);
++            gcm_count_header(ea);
+         }
+         if (!ea) {
+             /* get is sitting on an IO offset with no mapping -- the title
+@@ -2462,7 +2576,12 @@
+                 } else if (mfull == 0xE920u || mfull == 0xE924u) {
+                     cellGcmSetFlipCommand(vm_read32(dea) & 7u);
+                 } else if (subch == 0 || (subch == 1 && !s1_2d)) {
+-                    rsx_process_method(&s_state, m, vm_read32(dea));
++                    /* With whole headers it gets only what is still asked of
++                     * it: references, labels and the clear's values. Of the
++                     * draws it would see bits and pieces, and report them. */
++                    if (!fast || m == 0x50u || (m >= 0x1D6Cu && m <= 0x1D94u)) {
++                        rsx_process_method(&s_state, m, vm_read32(dea));
++                    }
+                     /* NV406E_SET_REFERENCE: queue the fence value for PACED
+                      * publication (gcm_ref_publish below) instead of letting a
+                      * later fence in the same batch overwrite it. */
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -379,7 +379,7 @@
+         const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
+         u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
+         const u32 pos = *load * 4 + lane;
+-        if (pos < RSX_DSP_VP_WORDS)
++        if (pos < RSX_DSP_VP_WORDS && rsx->vp[pos] != arg)
+         {
+             rsx->vp[pos] = arg;
+             rsx->vp_generation++;
+@@ -487,6 +487,166 @@
+     }
+ }
+ 
++/* ---- whole headers ------------------------------------------------------ */
++
++/* A frame is tens of thousands of command words, and nearly all of them are
++ * vertex constants and plain registers. rsx_dispatch_method asks a dozen
++ * questions about each word; here they are answered once for each method, and
++ * the constants of a header go over in one piece. That headers are worth
++ * taking whole was learnt from the inFAMOUS 2 port's engine, which comes from
++ * the same toolkit (github.com/SamiEnazi/infamous2-port, MIT). */
++enum {
++    DSP_WORD_STATE,                   /* a register that counts as state */
++    DSP_WORD_QUIET,                   /* a register that does not (see state_generation) */
++    DSP_WORD_CONSTANT,
++    DSP_WORD_PROGRAM,
++    DSP_WORD_INLINE,
++    DSP_WORD_OTHER                    /* rsx_dispatch_method's */
++};
++
++#define DSP_BURST_LIMIT 0x2000u       /* the methods of one subchannel */
++
++static u8 s_word_kinds[DSP_BURST_LIMIT >> 2];
++static int s_burst_ready;             /* 1: the table is made; -1: RSX_CONST_LOG wants to see every word */
++
++static u8 dsp_word_kind(u32 method)
++{
++    if (method >= M_VP_UPLOAD_CONST && method < M_VP_UPLOAD_CONST + 32 * 4)
++    {
++        return DSP_WORD_CONSTANT;
++    }
++    if (method >= M_VP_UPLOAD_INST && method < M_VP_UPLOAD_INST + 32 * 4)
++    {
++        return DSP_WORD_PROGRAM;
++    }
++    /* The packed forms of a constant attribute (vtx_const_fold), and the two
++     * writes that complete a register-fed vertex. */
++    if ((method >= 0x0A80 && method < 0x0B00) || (method >= 0x1500 && method < 0x1600) ||
++        (method >= 0x1880 && method < 0x1A00) || (method >= 0x1E40 && method < 0x1E80) || method == 0x1C0C)
++    {
++        return DSP_WORD_OTHER;
++    }
++    switch (method)
++    {
++    case M_INLINE_ARRAY:
++        return DSP_WORD_INLINE;
++    case M_VP_UPLOAD_CONST_ID:
++    case M_VP_UPLOAD_FROM_ID:
++        return DSP_WORD_QUIET;
++    case M_CLEAR_BUFFERS:
++    case M_VERTEX_BEGIN_END:
++    case M_VB_VERTEX_BATCH:
++    case M_VB_INDEX_BATCH:
++        return DSP_WORD_OTHER;
++    default:
++        return DSP_WORD_STATE;
++    }
++}
++
++static u32 dsp_word(const u32* word)
++{
++    const u8* bytes = (const u8*)word;
++    return ((u32)bytes[0] << 24) | ((u32)bytes[1] << 16) | ((u32)bytes[2] << 8) | bytes[3];
++}
++
++/* `count` words from `method` on, all inside the constant window. The load
++ * pointer does not move meanwhile: it is a register outside the window. */
++static void dsp_constant_words(rsx_dispatch* rsx, u32 method, const u32* words, u32 count)
++{
++    const u32 first = method >> 2;
++    const u64 from = (u64)rsx->regs[M_VP_UPLOAD_CONST_ID >> 2] * 4u + ((method - M_VP_UPLOAD_CONST) >> 2);
++    u32* const registers = &rsx->regs[first];
++    u32* const seen = &rsx->seen[first];
++    for (u32 index = 0; index < count; index++)
++    {
++        registers[index] = dsp_word(&words[index]);
++    }
++    for (u32 index = 0; index < count; index++)
++    {
++        seen[index]++;
++    }
++    const u64 limit = RSX_DSP_NUM_CONSTANTS * 4u;
++    if (from < limit)
++    {
++        const u32 room = (u32)(limit - from);
++        memcpy(&rsx->constants[0][0] + from, registers, (size_t)(count < room ? count : room) * sizeof(u32));
++    }
++}
++
++/* The same for the program window, whose load pointer goes on with every
++ * fourth word. */
++static void dsp_program_words(rsx_dispatch* rsx, u32 method, const u32* words, u32 count)
++{
++    u32* const load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
++    for (u32 index = 0; index < count; index++)
++    {
++        const u32 arg = dsp_word(&words[index]);
++        const u32 lane = (((method - M_VP_UPLOAD_INST) >> 2) + index) & 3u;
++        const u32 pos = *load * 4u + lane;
++        rsx->regs[(method >> 2) + index] = arg;
++        rsx->seen[(method >> 2) + index]++;
++        if (pos < RSX_DSP_VP_WORDS && rsx->vp[pos] != arg)
++        {
++            rsx->vp[pos] = arg;
++            rsx->vp_generation++;
++        }
++        *load += lane == 3u;
++    }
++}
++
++void rsx_dispatch_burst(rsx_dispatch* rsx, u32 method, int increasing, const u32* words, u32 count)
++{
++    if (!s_burst_ready)
++    {
++        for (u32 index = 0; index < DSP_BURST_LIMIT >> 2; index++)
++        {
++            s_word_kinds[index] = dsp_word_kind(index << 2);
++        }
++        s_burst_ready = getenv("RSX_CONST_LOG") ? -1 : 1;
++    }
++    method &= 0xFFFFC;
++    const int whole = s_burst_ready > 0 && method < DSP_BURST_LIMIT;
++    for (u32 index = 0; index < count;)
++    {
++        const u32 at = increasing ? method + index * 4u : method;
++        const u32 kind = whole && at < DSP_BURST_LIMIT ? s_word_kinds[at >> 2] : DSP_WORD_OTHER;
++        if (kind <= DSP_WORD_QUIET)
++        {
++            const u32 arg = dsp_word(&words[index++]);
++            rsx->state_generation += kind == DSP_WORD_STATE && rsx->regs[at >> 2] != arg;
++            rsx->regs[at >> 2] = arg;
++            rsx->seen[at >> 2]++;
++            continue;
++        }
++        if (kind <= DSP_WORD_PROGRAM && increasing)
++        {
++            const u32 end = (kind == DSP_WORD_CONSTANT ? M_VP_UPLOAD_CONST : M_VP_UPLOAD_INST) + 32 * 4;
++            const u32 left = count - index;
++            const u32 run = left < (end - at) >> 2 ? left : (end - at) >> 2;
++            if (kind == DSP_WORD_CONSTANT)
++            {
++                dsp_constant_words(rsx, at, words + index, run);
++            }
++            else
++            {
++                dsp_program_words(rsx, at, words + index, run);
++            }
++            index += run;
++            continue;
++        }
++        if (kind == DSP_WORD_INLINE && !increasing && rsx->inline_len + (count - index) * 4u <= RSX_DSP_INLINE_MAX_BYTES)
++        {
++            /* Vertices in the pushbuffer stay in guest byte order. */
++            memcpy(rsx->inline_data + rsx->inline_len, words + index, (size_t)(count - index) * 4u);
++            rsx->inline_len += (count - index) * 4u;
++            rsx->regs[at >> 2] = dsp_word(&words[count - 1u]);
++            rsx->seen[at >> 2] += count - index;
++            return;
++        }
++        rsx_dispatch_method(rsx, at, dsp_word(&words[index++]));
++    }
++}
++
+ /* ---- getters ----------------------------------------------------------- */
+ 
+ u32 rsx_dsp_clear_color(const rsx_dispatch* rsx)
+diff --git a/libs/video/rsx_dispatch.h b/libs/video/rsx_dispatch.h
+--- a/libs/video/rsx_dispatch.h
++++ b/libs/video/rsx_dispatch.h
+@@ -122,8 +122,10 @@
+ 
+     int in_begin_end;                 /* between BEGIN_END(prim) and (0)    */
+     u32 current_primitive;
+-    u32 vp_generation;                /* bumped on every vp[] write: lets the
+-                                       * renderer reuse a program's hash  */
++    u32 vp_generation;                /* bumped when a vp[] write CHANGES a
++                                       * word: lets the renderer reuse a
++                                       * program's hash (titles upload the
++                                       * same program again and again)     */
+     u32 state_generation;             /* bumped when a register write CHANGES
+                                        * a value, apart from the draw packets
+                                        * themselves and the transform
+@@ -163,6 +165,11 @@
+ 
+ /* Dispatch one register write. */
+ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg);
++
++/* The same for all data words of one FIFO header, straight from guest memory
++ * (big-endian): what rsx_dispatch_method would do with them one by one.
++ * `increasing`: each word goes to the next method, else all to the same. */
++void rsx_dispatch_burst(rsx_dispatch* rsx, u32 method, int increasing, const u32* words, u32 count);
+ 
+ /* ---- decoded state getters -------------------------------------------- */
+ 
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -36,6 +36,8 @@
+     u32 b, u32 l, u32 o, u32 p, u32 w, u32 h)
+ { (void)b; (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_live_draw_method(u32 m, u32 a) { (void)m; (void)a; }
++void rsx_live_draw_burst(u32 m, int i, const u32* w, u32 c) { (void)m; (void)i; (void)w; (void)c; }
++int  rsx_live_draw_running(void) { return 0; }
+ void rsx_live_draw_set_fifo_position(u32 g, u32 p) { (void)g; (void)p; }
+ void rsx_live_draw_note_inline_transfer(u32 d, u32 o, u32 v)
+ { (void)d; (void)o; (void)v; }
+@@ -434,6 +436,7 @@
+     s16 rt_ambient;              /* the inline constant with the game's ambient colour, or -1 */
+     s16 rt_suns[2];              /* ... and with its lights from far away, the sun's last */
+     ID3D12PipelineState* volatile capture_pso;   /* takes its triangles in */
++    u64 text_key;                /* the pso_key its texts carry in a capture (ld_shader_text_folder), 0: not in one yet */
+ } psocache_t;
+ typedef struct {
+     u64 hash;
+@@ -7459,6 +7462,39 @@
+     g.list->lpVtbl->OMSetBlendFactor(g.list, factor);
+ }
+ 
++/* Folders for shader texts (ld_shader_text_folder): LD_CAPTURE_HLSL for what
++ * a render capture draws with, LD_HLSL_DUMP for every new pipeline. The
++ * drawing thread asks for them before it has the first pipeline made. */
++static const char* g_ld_capture_texts = NULL;
++static const char* g_ld_all_texts = NULL;
++
++static void ld_write_shader_text(const char* folder, const char* what, u64 name, const char* stage, const char* text)
++{
++    char path[MAX_PATH];
++    snprintf(path, sizeof(path), "%s/%s_%016llx.%s.txt", folder, what, (unsigned long long)name, stage);
++    FILE* file = fopen(path, "wb");
++    if (file)
++    {
++        fputs(text, file);
++        fclose(file);
++    }
++}
++
++/* Something is missing on the screen then, and only these texts say what. */
++static void ld_keep_failed_texts(const char* vertexText, u64 vertexHash, const char* pixelText, u64 pixelHash)
++{
++    static volatile LONG kept = 0;
++    const char* folder = g_ld_capture_texts ? g_ld_capture_texts : g_ld_all_texts;
++    if (!folder || InterlockedIncrement(&kept) > 32)
++    {
++        return;
++    }
++    ld_write_shader_text(folder, "failed", vertexHash, "vs", vertexText);
++    ld_write_shader_text(folder, "failed", pixelHash, "ps", pixelText);
++    fprintf(stderr, "[pso-fail]   its texts: failed_%016llx.vs.txt and failed_%016llx.ps.txt in %s\n",
++            (unsigned long long)vertexHash, (unsigned long long)pixelHash, folder);
++}
++
+ static void ld_rt_apply_targets(D3D12_GRAPHICS_PIPELINE_STATE_DESC* description,
+                                 const render_state_t* state);   /* rsx_live_draw_rt.h */
+ static ID3D12PipelineState* build_pso(
+@@ -7545,6 +7581,7 @@
+                                   : "no compiler diagnostic";
+             fprintf(stderr, "[pso-fail] vertex compile: %.768s\n", msg);
+         }
++        ld_keep_failed_texts(vs_hlsl, vs_hash, ps_hlsl, ps_hash);
+         if (err) err->lpVtbl->Release(err); return NULL;
+     }
+     if (err) {
+@@ -7614,6 +7651,7 @@
+                                   : "no compiler diagnostic";
+             fprintf(stderr, "[pso-fail] pixel compile: %.768s\n", msg);
+         }
++        ld_keep_failed_texts(vs_hlsl, vs_hash, ps_hlsl, ps_hash);
+         if (err) err->lpVtbl->Release(err);
+         vs->lpVtbl->Release(vs); return NULL;
+     }
+@@ -7677,6 +7715,8 @@
+                     rs->blend_enable, rs->cull_enable, rs->cull_face);
+         if (removed != S_OK)
+             ld_dump_dred("CreateGraphicsPipelineState", hr);
++        else
++            ld_keep_failed_texts(vs_hlsl, vs_hash, ps_hlsl, ps_hash);
+     }
+     vs->lpVtbl->Release(vs); ps->lpVtbl->Release(ps);
+     return SUCCEEDED(hr) ? pso : NULL;
+@@ -8583,6 +8623,103 @@
+     return (int)(g_ld_frames & 3u);
+ }
+ 
++/* `key` draws with the pipeline whose texts are named by `textKey`. */
++static void ld_note_text_key(u64 key, u64 textKey)
++{
++    static FILE* list = NULL;
++    static int tried = 0;
++    if (!tried)
++    {
++        char path[MAX_PATH];
++        snprintf(path, sizeof(path), "%s/keys.txt", g_ld_capture_texts);
++        list = fopen(path, "ab");
++        tried = 1;
++    }
++    if (list)
++    {
++        fprintf(list, "%016llx %016llx\n", (unsigned long long)key, (unsigned long long)textKey);
++        fflush(list);
++    }
++}
++
++/* Where this draw's shader texts are to be written, or NULL. `found`: its
++ * pipeline, UINT32_MAX for one that is about to be made.
++ * A render capture (RSX_DRAW_CSV while its gate is open) has the texts of
++ * every pipeline it draws with, named by the draw's pso_key in draws.csv,
++ * which is *textKey then. Patched constants and more are part of that key, so
++ * many of them share a pipeline: the first one names the texts, keys.txt has
++ * the others, each with that first one.
++ * Every new pipeline's used to be written, in normal play too. The two files
++ * cost the drawing thread 0.9 ms, twenty times and more at once whenever
++ * something new came into view. */
++static const char* ld_shader_text_folder(u32 found, u64* textKey)
++{
++    static int asked = 0;
++    if (!asked)
++    {
++        g_ld_capture_texts = getenv("LD_CAPTURE_HLSL");
++        g_ld_all_texts = getenv("LD_HLSL_DUMP");
++        asked = 1;
++    }
++    *textKey = 0;
++    if (!g_ld_capture_texts || !s_csv_file || !s_csv_gate_open)
++    {
++        return found == UINT32_MAX ? g_ld_all_texts : NULL;
++    }
++    static u64 known[16384];          /* 0: free */
++    static u32 knownCount = 0;
++    const u64 key = live_legacy_pso_key();
++    u32 slot = (u32)(key >> 20) & 16383u;
++    while (known[slot] && known[slot] != key)
++    {
++        slot = (slot + 1u) & 16383u;
++    }
++    if (known[slot] == key)
++    {
++        return NULL;
++    }
++    if (knownCount >= 12288u)
++    {
++        static int said = 0;
++        if (!said)
++        {
++            said = 1;
++            fprintf(stderr, "[capture] 12288 different pso_keys in this run: no more shader texts are written\n");
++        }
++        return NULL;
++    }
++    known[slot] = key;
++    knownCount++;
++    if (found != UINT32_MAX && g.psos[found].text_key)
++    {
++        ld_note_text_key(key, g.psos[found].text_key);
++        return NULL;
++    }
++    *textKey = key;
++    return g_ld_capture_texts;
++}
++
++/* The current draw gets a pipeline that was made before. NULL: it is still
++ * being compiled (ld_pso_job). */
++static ID3D12PipelineState* ld_use_pso(u32 index)
++{
++    const psocache_t* entry = &g.psos[index];
++    g_ld_current_pso.entry = index;
++    g_ld_current_pso.ps_unit_mask = entry->ps_unit_mask;
++    g_ld_current_pso.hud_row_x = entry->hud_row_x;
++    g_ld_current_pso.hud_row_y = entry->hud_row_y;
++    g_ld_current_pso.hud_row_w = entry->hud_row_w;
++    g_ld_current_pso.colour_attr = entry->colour_attr;
++    g_ld_current_pso.const_first = entry->const_first;
++    g_ld_current_pso.const_count = entry->const_count;
++    if (!ld_pso_wait(index))
++    {
++        InterlockedIncrement(&g_ld_pso_draws_skipped);
++        return NULL;
++    }
++    return entry->pso;
++}
++
+ static ID3D12PipelineState* get_pso(
+     const rsx_vertex_layout_plan* masked_layout, int packed_payload)
+ {
+@@ -8854,36 +8991,25 @@
+ #if defined(YZ_PERF_PROFILE)
+     g_ld_profile.total.pso_lookups++;
+ #endif
+-    {
+-        const u32 found = ld_pso_index_find(key);
+-        if (found != UINT32_MAX) {
++    const u32 found = ld_pso_index_find(key);
+ #if defined(YZ_PERF_PROFILE)
+-            g_ld_profile.total.pso_hits++;
++    if (found != UINT32_MAX)
++        g_ld_profile.total.pso_hits++;
++    else
++        g_ld_profile.total.pso_misses++;
+ #endif
+-            g_ld_current_pso.entry = found;
+-            g_ld_current_pso.ps_unit_mask = g.psos[found].ps_unit_mask;
+-            g_ld_current_pso.hud_row_x = g.psos[found].hud_row_x;
+-            g_ld_current_pso.hud_row_y = g.psos[found].hud_row_y;
+-            g_ld_current_pso.hud_row_w = g.psos[found].hud_row_w;
+-            g_ld_current_pso.colour_attr = g.psos[found].colour_attr;
+-            g_ld_current_pso.const_first = g.psos[found].const_first;
+-            g_ld_current_pso.const_count = g.psos[found].const_count;
+-            if (!ld_pso_wait(found)) {
+-                InterlockedIncrement(&g_ld_pso_draws_skipped);
+-                return NULL;             /* still compiling (ld_pso_job) */
+-            }
+-            return g.psos[found].pso;
+-        }
+-    }
+-#if defined(YZ_PERF_PROFILE)
+-    g_ld_profile.total.pso_misses++;
+-#endif
+-    if (g.n_psos >= MAX_PSOS) {
++    if (found == UINT32_MAX && g.n_psos >= MAX_PSOS) {
+ #if defined(YZ_PERF_PROFILE)
+         g_ld_profile.total.pso_full++;
+ #endif
+         LD_PSO_BAIL("PSO cache full (MAX_PSOS)");
+         return NULL;
++    }
++    u64 textKey;
++    const char* const textFolder = ld_shader_text_folder(found, &textKey);
++    if (found != UINT32_MAX && !textFolder)
++    {
++        return ld_use_pso(found);
+     }
+ 
+     static char vs_hlsl[256 * 1024];
+@@ -9017,17 +9143,18 @@
+       char* c0 = fc && vi > 0 && (!fk || fk == live_legacy_pso_key())
+                  ? strstr(vs_hlsl, "Out.col0 = o[1];") : NULL;
+       if (c0) memcpy(c0, "Out.col0=1+0*_p;", 16); }   /* same length, in place */
+-    /* LD_HLSL_DUMP=<dir>: files named by the PSO key the draw CSV prints. */
+-    { static const char* hd = (const char*)-1;
+-      if (hd == (const char*)-1) hd = getenv("LD_HLSL_DUMP");
+-      if (hd) {
+-        char fn[MAX_PATH]; FILE* f;
+-        snprintf(fn, sizeof fn, "%s/hlsl_%016llx.vs.txt", hd, (unsigned long long)live_legacy_pso_key());
+-        f = fopen(fn, "wb"); if (f) { fputs(vi > 0 ? vs_hlsl : "<vp fail>", f); fclose(f); }
+-        snprintf(fn, sizeof fn, "%s/hlsl_%016llx.ps.txt", hd, (unsigned long long)live_legacy_pso_key());
+-        f = fopen(fn, "wb"); if (f) { fputs(fi > 0 ? ps_hlsl : "<fp fail>", f); fclose(f); }
+-      } }
+-    /* After the dump, so the dump shows the text replacements are keyed by. */
++    if (textFolder)
++    {
++        const u64 name = live_legacy_pso_key();
++        ld_write_shader_text(textFolder, "hlsl", name, "vs", vi > 0 ? vs_hlsl : "<vp fail>");
++        ld_write_shader_text(textFolder, "hlsl", name, "ps", fi > 0 ? ps_hlsl : "<fp fail>");
++        if (found != UINT32_MAX)
++        {
++            g.psos[found].text_key = textKey;
++            return ld_use_pso(found);    /* made long ago: only the texts were wanted */
++        }
++    }
++    /* After that, so the texts are the ones replacements are keyed by. */
+     int sceneReader = 0;
+     if (fi > 0 && ld_apply_ps_replacement(ps_hlsl, sizeof(ps_hlsl)))
+     {
+@@ -9061,6 +9188,7 @@
+     g.psos[entryIndex].pending = 0;
+     g.psos[entryIndex].velocity_pso = NULL;
+     g.psos[entryIndex].capture_pso = NULL;
++    g.psos[entryIndex].text_key = textKey;
+     g.psos[entryIndex].gi_receiver = (u8)(rs.gi_receiver != 0u);
+     g.psos[entryIndex].rt_kind = (u8)lit.kind;
+     g.psos[entryIndex].rt_holes = (u8)(rs.gi_receiver && strstr(ps_hlsl, "discard") != NULL);
+@@ -9218,9 +9346,57 @@
+      * the n_verts position at each one and the STRIP/FAN expansion must
+      * not bridge across a cut. */
+     u32*    cuts; u32 n_cuts, cap_cuts;
++    /* A draw the geometry cache knows reads the cache entry's arrays in place
++     * (dc_borrow): refs, ref_remap.occurrence_to_unique, cuts and compact_verts
++     * are the entry's then, to read and not to write or grow, and these are
++     * dc's own meanwhile. */
++    int borrowed;
++    rsx_vertex_ref* own_refs;
++    u32* own_occurrence;
++    u32 own_occurrences;
++    u32* own_cuts;
++    u8* own_verts;
+ } draw_ctx;
+ 
+ static draw_ctx dc;
++
++static void dc_give_back(void)
++{
++    if (dc.borrowed)
++    {
++        dc.refs = dc.own_refs;
++        dc.ref_remap.occurrence_to_unique = dc.own_occurrence;
++        dc.ref_remap.occurrence_capacity = dc.own_occurrences;
++        dc.cuts = dc.own_cuts;
++        dc.compact_verts = dc.own_verts;
++        dc.borrowed = 0;
++    }
++}
++
++/* Until dc_give_back, at the end of the draw: an entry can only be dropped by
++ * a later draw's lookup or at the end of the frame. */
++static void dc_borrow(const rsx_geom_entry* entry)
++{
++    dc_give_back();
++    dc.own_refs = dc.refs;
++    dc.own_occurrence = dc.ref_remap.occurrence_to_unique;
++    dc.own_occurrences = dc.ref_remap.occurrence_capacity;
++    dc.own_cuts = dc.cuts;
++    dc.own_verts = dc.compact_verts;
++    dc.refs = entry->refs;
++    dc.compact_verts = entry->vertices;
++    if (entry->refs_remapped)
++    {
++        dc.ref_remap.occurrence_to_unique = entry->occurrence;
++        dc.ref_remap.occurrence_capacity = entry->n_source_refs;   /* rsx_vertex_remap_index asks */
++    }
++    if (entry->n_cuts)
++    {
++        dc.cuts = entry->cuts;
++    }
++    dc.borrowed = 1;
++}
++
+ static const float* dc_vertex_attr_canonical(u32 vertex, u32 attr, float fallback[4]);
+ static int ld_soft_shadow_draw(const surface_t* surface, D3D12_CPU_DESCRIPTOR_HANDLE renderTarget,
+                                D3D12_CPU_DESCRIPTOR_HANDLE depthStencil, const D3D12_VIEWPORT* viewport,
+@@ -9229,6 +9405,7 @@
+ 
+ static void dc_reset(void)
+ {
++    dc_give_back();
+     dc.n_arr = dc.n_idx = dc.n_verts = dc.n_refs = 0;
+     dc.n_source_refs = 0;
+     dc.refs_remapped = 0;
+@@ -9639,57 +9816,13 @@
+         }
+     }
+ 
+-    if (entry->n_refs > dc.cap_refs)
+-    {
+-        rsx_vertex_ref* refs = (rsx_vertex_ref*)realloc(dc.refs, (size_t)entry->n_refs * sizeof(*refs));
+-        if (!refs)
+-        {
+-            return 0;
+-        }
+-        dc.refs = refs;
+-        dc.cap_refs = entry->n_refs;
+-    }
+-    if (entry->refs_remapped && entry->n_source_refs > dc.ref_remap.occurrence_capacity)
+-    {
+-        u32* occurrences = (u32*)realloc(dc.ref_remap.occurrence_to_unique,
+-                                         (size_t)entry->n_source_refs * sizeof(u32));
+-        if (!occurrences)
+-        {
+-            return 0;
+-        }
+-        dc.ref_remap.occurrence_to_unique = occurrences;
+-        dc.ref_remap.occurrence_capacity = entry->n_source_refs;
+-    }
+-    if (entry->n_cuts > dc.cap_cuts)
+-    {
+-        u32* cuts = (u32*)realloc(dc.cuts, (size_t)entry->n_cuts * sizeof(u32));
+-        if (!cuts)
+-        {
+-            return 0;
+-        }
+-        dc.cuts = cuts;
+-        dc.cap_cuts = entry->n_cuts;
+-    }
+-    if (!reserve_compact_vertices((u64)entry->n_refs * entry->stride))
+-    {
+-        return 0;
+-    }
+-
+-    memcpy(dc.refs, entry->refs, (size_t)entry->n_refs * sizeof(*dc.refs));
++    /* Nothing is copied: most of what is drawn lies in the resident buffer
++     * already (patches/0071), and then hardly any of this is read at all. */
++    dc_borrow(entry);
+     dc.n_refs = entry->n_refs;
+     dc.n_source_refs = entry->n_source_refs;
+     dc.refs_remapped = entry->refs_remapped;
+-    if (entry->refs_remapped)
+-    {
+-        memcpy(dc.ref_remap.occurrence_to_unique, entry->occurrence,
+-               (size_t)entry->n_source_refs * sizeof(u32));
+-    }
+-    if (entry->n_cuts)
+-    {
+-        memcpy(dc.cuts, entry->cuts, (size_t)entry->n_cuts * sizeof(u32));
+-    }
+     dc.n_cuts = entry->n_cuts;
+-    memcpy(dc.compact_verts, entry->vertices, (size_t)entry->n_refs * entry->stride);
+     dc.layout = *layout;
+     rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout,
+                                (rsx_vertex_guest_ptr_fn)g.guest_ptr, g.guest_user);
+@@ -14258,6 +14391,7 @@
+     const u64 drawBegin = ld_perf_ticks();
+     ld_fg_note_drawing();
+     sink_end_impl(user, r);
++    dc_give_back();
+     g_ld_draw_perf.totalTicks += ld_perf_ticks() - drawBegin;
+     g_ld_draw_perf.draws++;
+ #if defined(YZ_PERF_PROFILE)
+@@ -17518,6 +17652,44 @@
+         if (!g_ld_movie_track_rsx) return;
+     }
+     rsx_dispatch_method(&g.rsx, method, arg);
++}
++
++int rsx_live_draw_running(void)
++{
++    return g.ready != 0;
++}
++
++void rsx_live_draw_burst(u32 method, int increasing, const u32* words, u32 count)
++{
++    static int oneByOne = -1;
++    if (oneByOne < 0)
++    {
++        oneByOne = getenv("RSX_VERTEX_STATE_TRACE") != NULL;
++    }
++    if (oneByOne || ld_movie_composite_ui_enabled() || g_ld_debug_layer_enabled)
++    {
++        for (u32 index = 0; index < count; index++)
++        {
++            rsx_live_draw_method(increasing ? method + index * 4u : method, _byteswap_ulong(words[index]));
++        }
++        return;
++    }
++    if (!g.ready)
++    {
++        return;
++    }
++    if (g_ld_movie_mode)
++    {
++        if (g_ld_movie_track_rsx < 0)
++        {
++            g_ld_movie_track_rsx = getenv("RSX_MOVIE_TRACK") ? 1 : 0;
++        }
++        if (!g_ld_movie_track_rsx)
++        {
++            return;
++        }
++    }
++    rsx_dispatch_burst(&g.rsx, method, increasing, words, count);
+ }
+ 
+ void rsx_live_draw_set_movie_mode(int on)
+@@ -20121,6 +20293,7 @@
+     if (g.dev) g.dev->lpVtbl->Release(g.dev);
+     memset(&g, 0, sizeof(g));
+     if (dc.verts) { free(dc.verts); dc.verts = NULL; dc.cap_verts = 0; }
++    dc_give_back();
+     if (dc.refs) { free(dc.refs); dc.refs = NULL; dc.cap_refs = 0; }
+     if (dc.compact_verts) {
+         free(dc.compact_verts);
+diff --git a/libs/video/rsx_live_draw.h b/libs/video/rsx_live_draw.h
+--- a/libs/video/rsx_live_draw.h
++++ b/libs/video/rsx_live_draw.h
+@@ -69,6 +69,12 @@
+ 
+ /* Feed one NV method write. No-op when disabled or uninitialized. */
+ void rsx_live_draw_method(u32 method, u32 arg);
++/* All data words of one FIFO header at once, as they lie in guest memory
++ * (rsx_dispatch_burst). */
++void rsx_live_draw_burst(u32 method, int increasing, const u32* words, u32 count);
++/* Whether it has started (rsx_live_draw_init) and not lost its device since:
++ * rsx_live_draw_enabled only says that it is wanted. */
++int rsx_live_draw_running(void);
+ 
+ /* Publish the FIFO bounds associated with the next flip method.  The live
+  * consumer calls this only for driver-queue methods; ordinary method traffic
+diff --git a/libs/video/tests/test_gcm_fifo_headers.c b/libs/video/tests/test_gcm_fifo_headers.c
+new file mode 100644
+--- /dev/null
++++ b/libs/video/tests/test_gcm_fifo_headers.c
+@@ -0,0 +1,424 @@
++/* The FIFO walk reads plain method headers whole (gcm_fifo_plain_headers);
++ * that must do exactly what reading them word by word does.
++ *
++ * Random command streams are walked in two processes, one of them with
++ * GCM_FIFO_FAST=0: plain headers of both kinds and every length, headers that
++ * reach from one page of the IO table into the next (the pages lie apart in
++ * guest memory here), headers that run over the references, reports and
++ * clears, jumps, calls and returns, semaphores, inline transfers, user
++ * commands, other subchannels, flip words and words that are no command. Every
++ * word the renderer gets and when, what rsx_process_method still has to see,
++ * every fence, what the guest is told of the drain's position, and where the
++ * walk stands after each pass must be the same. And where the live renderer
++ * does not run, rsx_process_method must get every word.
++ *
++ * clang-cl /O2 /Gy /I include /I libs/video
++ *   libs/video/tests/test_gcm_fifo_headers.c /link /OPT:REF
++ * gcc -std=gnu17 -O2 -I include -I libs/video
++ *   libs/video/tests/test_gcm_fifo_headers.c -ffunction-sections
++ *   -fdata-sections -Wl,--gc-sections -pthread -o /tmp/test_gcm_fifo_headers
++ *   (clang on macOS: -Wl,-dead_strip)
++ */
++#include "../cellGcmSys.c"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#ifdef _WIN32
++#define popen _popen
++#define pclose _pclose
++#endif
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int vm_inline_ok = 1;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++ps3_guest_caller_fn g_ps3_guest_caller;
++PPU_THREAD_LOCAL ppu_context* g_active_ctx;
++u32 g_rsx_last_reference;
++void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
++void ppu_dump_bctrl_ring(uint32_t n, const char* why) { (void)n; (void)why; }
++void ppu_dump_guest_stack(ppu_context* c, const char* why) { (void)c; (void)why; }
++void rsx_state_init(rsx_state* state) { (void)state; }
++int  rsx_draw_engine_enabled(void) { return 0; }
++void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
++void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
++void rsx_draw_engine_set_display_buffer(u32 i, u32 l, u32 o, u32 p, u32 w, u32 h)
++{ (void)i; (void)l; (void)o; (void)p; (void)w; (void)h; }
++int  cellVdec_open_count(void) { return 0; }
++void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int  rsx_live_draw_enabled(void) { return 1; }
++static int running = 1;
++int  rsx_live_draw_running(void) { return running; }
++void rsx_live_draw_set_display_buffer(u32 i, u32 l, u32 o, u32 p, u32 w, u32 h)
++{ (void)i; (void)l; (void)o; (void)p; (void)w; (void)h; }
++int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
++{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
++void rsx_live_draw_note_resolve(u32 a, u32 b, u32 c, u32 d) { (void)a; (void)b; (void)c; (void)d; }
++void rsx_live_draw_frame_ready(u32 flip) { (void)flip; }
++void rsx_live_draw_frame_starts(u32 flip) { (void)flip; }
++int  rsx_live_draw_flip_paced(u32 flip) { (void)flip; return 0; }
++int  rsx_live_draw_resolve_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h,
++                                u32 i, u32 j, u32 k, u32 l)
++{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)j; (void)k; (void)l; return 0; }
++
++/* ---- what is compared --------------------------------------------------- */
++
++static u64 seen_words, seen_others;   /* digests */
++static unsigned n_words, n_bursts, n_old_decoder;
++static u32 transfer_target;           /* guest address an inline transfer writes to */
++
++static void mix(u64* digest, u64 value)
++{
++    *digest = (*digest ^ value) * 0x100000001B3ull;
++    *digest ^= *digest >> 29;
++}
++
++/* With the word an inline transfer wrote last, so that the order of the two
++ * counts (the renderer reads what such a transfer wrote when it draws), and
++ * with where the guest has been told that the drain is. */
++void rsx_live_draw_method(u32 method, u32 arg)
++{
++    mix(&seen_words, method);
++    mix(&seen_words, arg);
++    mix(&seen_words, vm_read32(transfer_target));
++    mix(&seen_words, g_gcm_fifo_drained_ea);
++    n_words++;
++}
++
++void rsx_live_draw_burst(u32 method, int increasing, const u32* words, u32 count)
++{
++    n_bursts++;
++    for (u32 index = 0; index < count; index++)
++    {
++        const u8* bytes = (const u8*)&words[index];
++        rsx_live_draw_method(increasing ? method + index * 4u : method,
++                             ((u32)bytes[0] << 24) | ((u32)bytes[1] << 16) | ((u32)bytes[2] << 8) | bytes[3]);
++    }
++}
++
++/* While the live renderer draws, only these are still asked for. */
++int rsx_process_method(rsx_state* state, u32 method, u32 data)
++{
++    (void)state;
++    n_old_decoder++;
++    if (method == 0x50u)
++    {
++        g_rsx_last_reference = data;
++    }
++    if (method == 0x50u || (method >= 0x1D6Cu && method <= 0x1D94u))
++    {
++        mix(&seen_others, method);
++        mix(&seen_others, data);
++        mix(&seen_others, n_words);
++    }
++    return 0;
++}
++
++void rsx_raise_user_cmd(uint32_t arg)
++{
++    mix(&seen_others, 0xEB00u);
++    mix(&seen_others, arg);
++    mix(&seen_others, n_words);
++}
++
++/* ---- streams ------------------------------------------------------------ */
++
++#define IO_ADDR    0x00100000u
++#define IO_SIZE    0x00400000u
++#define CMD_SIZE   0x00010000u
++#define SUB_IO     0x00200000u        /* what CALLs go to */
++#define TARGET_IO  0x00300000u        /* what inline transfers and reports write to */
++#define APART_IO   0x01000000u        /* six pages that lie apart in memory */
++#define APART_EA   0x04000000u
++#define PAGE       0x00100000u
++
++static uint32_t heap = 0x00800000u;
++static u32 host_alloc(u32 size, u32 align)
++{
++    if (!align) align = 4;
++    heap = (heap + align - 1u) & ~(align - 1u);
++    u32 r = heap;
++    heap += size;
++    return r;
++}
++static void host_w32(u32 ea, u32 v) { vm_write32(ea, v); }
++
++static u64 state = 1;
++static u32 any(void)
++{
++    state ^= state << 13; state ^= state >> 7; state ^= state << 17;
++    return (u32)(state >> 16);
++}
++static u32 below(u32 limit) { return any() % limit; }
++
++static u32 at;                        /* IO offset of the next word */
++static void word(u32 value) { vm_write32(gcm_io2ea(at), value); at += 4; }
++static void header(u32 type, u32 subchannel, u32 method, u32 count)
++{
++    word((type << 29) | (count << 18) | (subchannel << 13) | method);
++}
++
++static u32 some_count(void)
++{
++    const u32 pick = below(100);
++    return pick < 8 ? 0 : pick < 60 ? 1 + below(4) : pick < 86 ? 1 + below(40) : pick < 97 ? 1 + below(400) : 1 + below(2047);
++}
++
++static u32 some_method(void)
++{
++    static const struct { u32 from, words; } places[] = {
++        { 0x1EFC, 33 }, { 0x1EFC, 1 }, { 0x1F00, 32 }, { 0x0B80, 32 }, { 0x1E9C, 4 }, { 0x1800, 12 }, { 0x1D60, 20 },
++        { 0x0040, 24 }, { 0x0190, 10 }, { 0x0A80, 64 }, { 0x1FE0, 8 }, { 0x0000, 2048 }, { 0x0000, 2048 },
++    };
++    const u32 place = below(sizeof(places) / sizeof(*places));
++    const u32 method = places[place].from + below(places[place].words) * 4u;
++    /* A header that begins at a semaphore method is one; those are made below,
++     * with labels that exist. */
++    return method >= 0x64u && method <= 0x6Cu ? 0x70u : method;
++}
++
++static void plain_header(void)
++{
++    const u32 count = some_count(), type = below(5) ? 0u : 2u;
++    const u32 method = some_method();
++    /* Once in a while with the two low bits that hardware ignores. */
++    word((type << 29) | (count << 18) | method | (below(60) ? 0u : below(2) ? 1u : 3u));
++    for (u32 index = 0; index < count; index++)
++    {
++        word(any());
++    }
++}
++
++static unsigned flips;
++
++static void command(int main_path)
++{
++    const u32 pick = below(100);
++    if (pick < 72)
++    {
++        plain_header();
++    }
++    else if (pick < 77)                                   /* a fence */
++    {
++        header(0, 0, 0x50, 1); word(any());
++    }
++    else if (pick < 81)                                   /* label offset, (acquire,) release */
++    {
++        const u32 label = below(256) * 0x10u, value = any();
++        if (below(2)) { header(0, 0, 0x64, 3); word(label); word(value); word(value); }
++        else { header(0, 0, 0x64, 1); word(label); header(0, 0, 0x6C, 1); word(value); }
++    }
++    else if (pick < 84)                                   /* an inline transfer */
++    {
++        const u32 words = 1 + below(8);
++        header(0, 2, 0x0188, 1); word(0xFEED0001u);
++        header(0, 2, 0x0300, 4); word(0xB); word(0x01000100u); word(0); word(TARGET_IO);
++        header(0, 5, 0x0304, 3); word(0); word(0x00010000u | words); word(0x00010000u | words);
++        header(0, 5, 0x0400, words); for (u32 index = 0; index < words; index++) word(any());
++    }
++    else if (pick < 86)                                   /* a report into main memory, and one that is not */
++    {
++        header(0, 0, 0x01A8, 1); word(0xFEED0001u);
++        header(0, 0, 0x1800, 1); word(0x01000000u | (TARGET_IO + 0x1000u + below(64) * 16u));
++        header(0, 0, 0x01A8, 1); word(0x66626660u);
++        header(0, 0, 0x1800, 1); word(0x01000000u | below(64) * 16u);
++    }
++    else if (pick < 88)                                   /* the 3D object on subchannel 1 */
++    {
++        const u32 count = 1 + below(6);
++        header(0, 1, 0x1A00 + below(64) * 4u, count); for (u32 index = 0; index < count; index++) word(any());
++    }
++    else if (pick < 90)                                   /* a user command, and a method the 2D objects ignore */
++    {
++        header(0, 7, 0x0B00, 1); word(any());
++        header(0, 2 + below(6), 0x0100, 1); word(any());
++    }
++    else if (pick < 92)                                   /* no command at all */
++    {
++        word((0x80000000u | any()) & 0xF7FFFFFCu);
++    }
++    else if (main_path && pick < 94 && flips < 24)
++    {
++        flips++;
++        s_flips_issued++;
++        word(GCM_FLIP_MARKER | ((s_flips_issued & 31u) << 3) | below(8));
++    }
++    else if (main_path && pick < 97)                      /* a jump over something unread */
++    {
++        const u32 skip = below(64);
++        word(0x20000000u | (at + 4u + skip * 4u));
++        for (u32 index = 0; index < skip; index++) word(any());
++    }
++    else if (main_path)
++    {
++        word((SUB_IO + below(4) * 0x10000u) | 2u);
++    }
++}
++
++static void note_state(u64* digest)
++{
++    const u32 values[] = { s_fifo_getoff, s_fifo_calloff, s_last_ring_off, s_sema_offset, s_report_dma, s_tr_i,
++                           s_flip_words_drained, s_flips_drained, s_ring_drain_lap, g_gcm_fifo_drained_ea,
++                           vm_read32(GCM_CONTROL_GUEST_ADDR + 4), vm_read32(GCM_CONTROL_GUEST_ADDR + 8) };
++    for (u32 index = 0; index < sizeof(values) / sizeof(*values); index++)
++    {
++        mix(digest, values[index]);
++    }
++    for (u32 index = 0; index < GCM_TRACE_N; index++)
++    {
++        mix(digest, s_tr_off[index]);
++        mix(digest, s_tr_w[index]);
++    }
++}
++
++static void walk_streams(unsigned streams)
++{
++    vm_base = (uint8_t*)calloc(1, ppu_hle_inject_base + 0x10000u);
++    if (!vm_base) { puts("D no memory"); return; }
++    ppu_vm_size = ppu_hle_inject_base + 0x10000u;
++    cellGcmSetupContext(host_alloc(4, 4), CMD_SIZE, IO_SIZE, IO_ADDR, host_alloc, host_w32);
++    static const u32 apart[6] = { 3, 0, 5, 1, 4, 2 };
++    for (u32 page = 0; page < 6; page++)
++    {
++        cellGcmMapEaIoAddress(APART_EA + apart[page] * PAGE, APART_IO + page * PAGE, PAGE);
++    }
++    transfer_target = gcm_io2ea(TARGET_IO);
++    u32 last_start = 0;
++
++    for (unsigned stream = 0; stream < streams; stream++)
++    {
++        state = 0x9E3779B97F4A7C15ull * (stream + 1u);
++        for (u32 index = 0; index < 4; index++)           /* what CALLs go to */
++        {
++            at = SUB_IO + index * 0x10000u;
++            for (u32 left = 1 + below(12); left && at < SUB_IO + index * 0x10000u + 0x8000u; left--) command(0);
++            word(0x00020000u);
++        }
++        /* Two stretches, each around the border between two pages. */
++        u32 stops[16], n_stops = 0;
++        const u32 first = 1 + below(5), second = 1 + (first + below(4)) % 5;
++        flips = 0;
++        at = APART_IO + first * PAGE - 4u * below(0x4000);
++        const u32 start = at;
++        for (u32 part = 0; part < 2; part++)
++        {
++            const u32 border = APART_IO + (part ? second : first) * PAGE;
++            for (u32 left = 100 + below(200); left && at < border + 0x60000u; left--)
++            {
++                command(1);
++                if (n_stops < 14 && !below(40)) stops[n_stops++] = at;
++            }
++            if (!part)
++            {
++                const u32 there = APART_IO + second * PAGE - 0x10000u - 4u * below(0x4000);
++                word(0x20000000u | there);
++                at = there;
++            }
++        }
++        stops[n_stops++] = at;
++
++        seen_words = seen_others = 14695981039346656037ull;
++        s_fifo_getoff = last_start = start;
++        unsigned passes = 0;
++        for (u32 index = 0; index < n_stops; index++)
++        {
++            vm_write32(GCM_CONTROL_GUEST_ADDR + 0, stops[index]);
++            for (u32 pass = 0; pass < 64 && s_fifo_getoff != stops[index]; pass++, passes++)
++            {
++                cellGcm_rsx_process_fifo();
++                note_state(&seen_others);
++            }
++        }
++        while (s_ref_qhead != s_ref_qtail)                /* the fences the passes have left */
++        {
++            gcm_ref_publish_one();
++            mix(&seen_others, vm_read32(GCM_CONTROL_GUEST_ADDR + 8));
++        }
++        for (u32 index = 0; index < 256; index++)
++        {
++            mix(&seen_others, vm_read32(GCM_LABEL_GUEST_BASE + index * 0x10u));
++            mix(&seen_others, s_report_data[index].value);
++        }
++        printf("D %u %016llx %016llx words %u passes %u %s\n", stream, (unsigned long long)seen_words,
++               (unsigned long long)seen_others, n_words, passes, s_fifo_getoff == at ? "through" : "NOT through");
++    }
++    /* The same stream once more without the live renderer: an older backend
++     * draws then, from what rsx_process_method gets. */
++    const unsigned bursts = n_bursts, words = n_words, decoded = n_old_decoder;
++    running = 0;
++    for (u32 pass = 0, end = at; pass < 64 && (!pass || s_fifo_getoff != end); pass++)
++    {
++        if (!pass) { s_fifo_getoff = last_start; vm_write32(GCM_CONTROL_GUEST_ADDR + 0, end); }
++        cellGcm_rsx_process_fifo();
++    }
++    printf("D without the live renderer: %u words, %u for the older decoder\n", n_words - words, n_old_decoder - decoded);
++    printf("B %u\n", n_bursts == bursts ? bursts : 0u);
++    free(vm_base);
++}
++
++static int next_line(FILE* from, char* line, int size, unsigned* bursts)
++{
++    while (fgets(line, size, from))
++    {
++        if (line[0] == 'D') return 1;
++        if (line[0] == 'B') *bursts = (unsigned)strtoul(line + 2, NULL, 10);
++    }
++    return 0;
++}
++
++int main(int argc, char** argv)
++{
++    const unsigned streams = 600;
++    if (argc > 1)
++    {
++#ifdef _WIN32
++        _putenv(strcmp(argv[1], "general") ? "GCM_FIFO_FAST=" : "GCM_FIFO_FAST=0");
++#else
++        if (!strcmp(argv[1], "general")) setenv("GCM_FIFO_FAST", "0", 1); else unsetenv("GCM_FIFO_FAST");
++#endif
++        walk_streams(streams);
++        return 0;
++    }
++    FILE* walks[2];
++    for (int index = 0; index < 2; index++)
++    {
++        char line[1024];
++        snprintf(line, sizeof(line), "\"%s\" %s", argv[0], index ? "general" : "whole");
++        walks[index] = popen(line, "r");
++        if (!walks[index]) { puts("FAIL: cannot start myself"); return 1; }
++    }
++    char lines[2][256];
++    unsigned bursts[2] = { 0, 0 }, same = 0, different = 0;
++    for (;;)
++    {
++        const int whole = next_line(walks[0], lines[0], sizeof(lines[0]), &bursts[0]);
++        const int general = next_line(walks[1], lines[1], sizeof(lines[1]), &bursts[1]);
++        if (!whole || !general)
++        {
++            different += whole != general;
++            break;
++        }
++        if (strcmp(lines[0], lines[1]) || strstr(lines[0], "NOT"))
++        {
++            if (different++ < 4) printf("[FAIL] whole headers: %s       word by word: %s", lines[0], lines[1]);
++        }
++        else
++        {
++            same++;
++        }
++    }
++    pclose(walks[0]);
++    pclose(walks[1]);
++    const int ok = !different && same == streams + 1u && bursts[0] > streams && !bursts[1];
++    printf("[gcm_fifo_headers] %s (%u streams the same, %u not; %u headers read whole, %u in the other walk)\n",
++           ok ? "PASS" : "FAIL", same, different, bursts[0], bursts[1]);
++    return !ok;
++}
+diff --git a/libs/video/tests/test_gcm_fifo_user_command.c b/libs/video/tests/test_gcm_fifo_user_command.c
+--- a/libs/video/tests/test_gcm_fifo_user_command.c
++++ b/libs/video/tests/test_gcm_fifo_user_command.c
+@@ -17,6 +17,7 @@
+ #include <stdlib.h>
+ uint8_t* vm_base;
+ uint32_t ppu_vm_size;
++int vm_inline_ok;
+ int g_resv_store_active;
+ uint32_t g_ww_lo, g_ww_hi;
+ void ppu_resv_break_store(uint64_t ea) { (void)ea; }
+@@ -37,10 +38,16 @@
+ int  rsx_draw_engine_enabled(void) { return 0; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
++void rsx_draw_engine_set_display_buffer(u32 i, u32 l, u32 o, u32 p, u32 w, u32 h)
++{ (void)i; (void)l; (void)o; (void)p; (void)w; (void)h; }
++int  cellVdec_open_count(void) { return 0; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
++void rsx_live_draw_burst(u32 method, int increasing, const u32* words, u32 count)
++{ (void)method; (void)increasing; (void)words; (void)count; }
++int  rsx_live_draw_running(void) { return 0; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+ { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
+ void rsx_live_draw_note_resolve(u32 a, u32 b, u32 c, u32 d) { (void)a; (void)b; (void)c; (void)d; }
+diff --git a/libs/video/tests/test_gcm_flip_wrap.c b/libs/video/tests/test_gcm_flip_wrap.c
+--- a/libs/video/tests/test_gcm_flip_wrap.c
++++ b/libs/video/tests/test_gcm_flip_wrap.c
+@@ -19,6 +19,7 @@
+ #include <stdlib.h>
+ uint8_t* vm_base;
+ uint32_t ppu_vm_size;
++int vm_inline_ok;
+ int g_resv_store_active;
+ uint32_t g_ww_lo, g_ww_hi;
+ void ppu_resv_break_store(uint64_t ea) { (void)ea; }
+@@ -40,13 +41,22 @@
+ int  rsx_draw_engine_enabled(void) { return 0; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
++void rsx_draw_engine_set_display_buffer(u32 i, u32 l, u32 o, u32 p, u32 w, u32 h)
++{ (void)i; (void)l; (void)o; (void)p; (void)w; (void)h; }
++int  cellVdec_open_count(void) { return 0; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
++void rsx_live_draw_burst(u32 method, int increasing, const u32* words, u32 count)
++{ (void)method; (void)increasing; (void)words; (void)count; }
++int  rsx_live_draw_running(void) { return 0; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+ { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
+ void rsx_live_draw_note_resolve(u32 a, u32 b, u32 c, u32 d) { (void)a; (void)b; (void)c; (void)d; }
++void rsx_live_draw_frame_ready(u32 flip) { (void)flip; }
++void rsx_live_draw_frame_starts(u32 flip) { (void)flip; }
++int  rsx_live_draw_flip_paced(u32 flip) { (void)flip; return 0; }
+ int  rsx_live_draw_resolve_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h,
+                                 u32 i, u32 j, u32 k, u32 l)
+ { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)j; (void)k; (void)l; return 0; }
+@@ -80,7 +90,8 @@
+     const u32 marker = vm_read32(cur), next = vm_read32(cur + 4), now = vm_read32(ctx + 8);
+     const int wrapped = next == (0x20000000u | gcm_ea2io(begin)) && now == begin;
+     const int advanced = next == 0 && now == cur + 4;
+-    const int ok = r == 1 && marker == (GCM_FLIP_MARKER | 1u) && (want_wrap ? wrapped : advanced);
++    /* Bits 3-7 of the marker are the low bits of the flip's number. */
++    const int ok = r == 1 && (marker & ~0xF8u) == (GCM_FLIP_MARKER | 1u) && (want_wrap ? wrapped : advanced);
+     printf("[%s] %s: marker 0x%08X, next word 0x%08X, current %s\n", ok ? "PASS" : "FAIL", what,
+            marker, next, wrapped ? "rewound to begin (JUMP written)" : advanced ? "advanced past the marker" : "?");
+     fails += !ok;
+diff --git a/libs/video/tests/test_rsx_dispatch_burst.c b/libs/video/tests/test_rsx_dispatch_burst.c
+new file mode 100644
+--- /dev/null
++++ b/libs/video/tests/test_rsx_dispatch_burst.c
+@@ -0,0 +1,173 @@
++/*
++ * ps3recomp - rsx_dispatch_burst does what rsx_dispatch_method does
++ *
++ * rsx_dispatch_burst takes all data words of a FIFO header at once and has
++ * short ways for constants, programs, inline vertices and plain registers.
++ * The same random headers go through it and, word by word, through
++ * rsx_dispatch_method: registers, program, constants, inline vertices, the
++ * counters and every call to the renderer have to be the same after each.
++ *
++ * Build (standalone):
++ *   cc -std=c11 -O2 -I include -I libs/video libs/video/tests/test_rsx_dispatch_burst.c \
++ *      libs/video/rsx_dispatch.c -o /tmp/test_rsx_dispatch_burst
++ */
++#include "rsx_dispatch.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* The calls one dispatcher made to its renderer, folded into a number. */
++typedef struct {
++    unsigned long long sum;
++    u32 calls;
++} heard;
++
++static void hear(void* user, u32 what, u32 a, u32 b)
++{
++    heard* h = (heard*)user;
++    h->sum = (h->sum ^ what) * 1099511628211ull;
++    h->sum = (h->sum ^ a) * 1099511628211ull;
++    h->sum = (h->sum ^ b) * 1099511628211ull;
++    h->calls++;
++}
++
++/* What a renderer would read at that moment counts as well. */
++static u32 look(const rsx_dispatch* rsx)
++{
++    u32 sum = rsx->state_generation * 31u + rsx->in_begin_end;
++    for (u32 index = 0; index < RSX_DSP_NUM_CONSTANTS * 4u; index++)
++    {
++        sum = sum * 16777619u ^ rsx->constants[index >> 2][index & 3];
++    }
++    return sum;
++}
++
++static void on_clear(void* u, const rsx_dispatch* r, u32 mask) { hear(u, 1, mask, look(r)); }
++static void on_begin(void* u, const rsx_dispatch* r, u32 prim) { hear(u, 2, prim, look(r)); }
++static void on_end(void* u, const rsx_dispatch* r) { hear(u, 3, r->inline_len, look(r)); }
++static void on_arrays(void* u, const rsx_dispatch* r, u32 first, u32 count) { hear(u, 4, first, count); (void)r; }
++static void on_index(void* u, const rsx_dispatch* r, u32 first, u32 count) { hear(u, 5, first, count); (void)r; }
++static void on_vertex(void* u, const rsx_dispatch* r) { hear(u, 6, r->regs[0x1C0C >> 2], look(r)); }
++static void on_inline(void* u, const rsx_dispatch* r, const u8* data, u32 bytes)
++{
++    u32 sum = 0;
++    for (u32 index = 0; index < bytes; index++)
++    {
++        sum = sum * 16777619u ^ data[index];
++    }
++    hear(u, 7, bytes, sum);
++    (void)r;
++}
++
++static unsigned long long g_random = 88172645463325252ull;
++static u32 pick(u32 limit)
++{
++    g_random ^= g_random << 13;
++    g_random ^= g_random >> 7;
++    g_random ^= g_random << 17;
++    return (u32)(g_random >> 20) % limit;
++}
++
++static rsx_dispatch* start(heard* h)
++{
++    rsx_dispatch* rsx = (rsx_dispatch*)calloc(1, sizeof(*rsx));
++    rsx_dispatch_sink sink;
++    memset(&sink, 0, sizeof(sink));
++    sink.user = h;
++    sink.clear = on_clear;
++    sink.begin = on_begin;
++    sink.end = on_end;
++    sink.draw_arrays = on_arrays;
++    sink.draw_index_array = on_index;
++    sink.inline_array = on_inline;
++    sink.immediate_vertex = on_vertex;
++    rsx_dispatch_init(rsx, &sink);
++    return rsx;
++}
++
++int main(int argc, char** argv)
++{
++    const u32 rounds = argc > 1 ? (u32)strtoul(argv[1], NULL, 0) : 200000u;
++    heard first = {14695981039346656037ull, 0}, second = first;
++    rsx_dispatch* whole = start(&first);
++    rsx_dispatch* single = start(&second);
++    /* The places where something happens, and their neighbours. */
++    static const u32 places[] = {0x0000, 0x0050, 0x0060, 0x0200, 0x0A70, 0x0A80, 0x0AF0, 0x0B70, 0x0B80, 0x0BF0, 0x14F0, 0x1500,
++                                 0x1508, 0x15F0, 0x1680, 0x1740, 0x1800, 0x1808, 0x1814, 0x1818, 0x1824, 0x1880, 0x1900, 0x1940,
++                                 0x19F0, 0x1A00, 0x1C00, 0x1C0C, 0x1D90, 0x1D94, 0x1E40, 0x1E70, 0x1E98, 0x1E9C, 0x1EFC, 0x1F00,
++                                 0x1F70, 0x1F80, 0x1FF0, 0x1FFC, 0x3F00, 0xE920, 0xE944};
++    static u8 bytes[2048 * 4 + 16];
++    u32 failed = 0;
++    for (u32 round = 0; round < rounds && !failed; round++)
++    {
++        u32 method = places[pick(sizeof(places) / sizeof(*places))];
++        int increasing = pick(4) != 0;
++        u32 count = 1u + pick(pick(8) ? 40u : 1500u);
++        const u32 kind = pick(16);
++        if (kind < 4)
++        {
++            method = 0x1EFC;                /* constants, as a title sends them */
++            increasing = 1;
++            count = 1u + 4u * (1u + pick(8));
++        }
++        else if (kind == 4)
++        {
++            method = 0x1818;                /* vertices in the pushbuffer */
++            increasing = 0;
++            count = 1u + pick(2047);
++        }
++        else if (kind == 5)
++        {
++            method = 0x1808;                /* begin, end */
++            count = 1;
++        }
++        else if (kind == 6)
++        {
++            method += pick(64) * 4u;
++        }
++        u32* words = (u32*)bytes;
++        for (u32 index = 0; index < count; index++)
++        {
++            /* Small numbers, so that values repeat and load pointers stay in and just out of range. */
++            u32 value = pick(3) ? pick(600) : (u32)g_random;
++            if (kind == 5 && pick(2))
++            {
++                value = 0;
++            }
++            bytes[index * 4u] = (u8)(value >> 24);
++            bytes[index * 4u + 1u] = (u8)(value >> 16);
++            bytes[index * 4u + 2u] = (u8)(value >> 8);
++            bytes[index * 4u + 3u] = (u8)value;
++        }
++        rsx_dispatch_burst(whole, method, increasing, words, count);
++        for (u32 index = 0; index < count; index++)
++        {
++            const u8* b = bytes + index * 4u;
++            rsx_dispatch_method(single, increasing ? method + index * 4u : method,
++                                ((u32)b[0] << 24) | ((u32)b[1] << 16) | ((u32)b[2] << 8) | b[3]);
++        }
++        failed = memcmp(whole->regs, single->regs, sizeof(whole->regs)) != 0 ? 1u
++               : memcmp(whole->vp, single->vp, sizeof(whole->vp)) != 0 ? 2u
++               : memcmp(whole->constants, single->constants, sizeof(whole->constants)) != 0 ? 3u
++               : memcmp(whole->seen, single->seen, sizeof(whole->seen)) != 0 ? 4u
++               : whole->inline_len != single->inline_len || whole->inline_dropped != single->inline_dropped ||
++                         memcmp(whole->inline_data, single->inline_data, sizeof(whole->inline_data)) != 0 ? 5u
++               : whole->state_generation != single->state_generation || whole->vp_generation != single->vp_generation ? 6u
++               : whole->in_begin_end != single->in_begin_end || whole->current_primitive != single->current_primitive ? 7u
++               : first.sum != second.sum || first.calls != second.calls ? 8u : 0u;
++        if (failed)
++        {
++            printf("[FAIL] round %u: method 0x%04X, %s, %u words: difference %u\n", round, method,
++                   increasing ? "increasing" : "not increasing", count, failed);
++        }
++    }
++    if (!failed)
++    {
++        printf("[PASS] %u headers, %u calls to the renderer, %u state changes, %u program changes\n", rounds, first.calls,
++               whole->state_generation, whole->vp_generation);
++    }
++    free(whole);
++    free(single);
++    return failed != 0;
++}
+diff --git a/runtime/host/host_stubs.c b/runtime/host/host_stubs.c
+--- a/runtime/host/host_stubs.c
++++ b/runtime/host/host_stubs.c
+@@ -30,6 +30,10 @@
+  * checks keyed off this stay out of the way (see VM_READY in vm.h, which
+  * takes vm_base != 0 as the other way to be ready). */
+ uint32_t ppu_vm_size = 0;
++
++/* ppu_loader.cpp - whether guest memory may be read directly. With 0 the FIFO
++ * walk takes every word the general way (gcm_fifo_fast in cellGcmSys.c). */
++int vm_inline_ok = 0;
+ 
+ /* ppu_loader.cpp - out-of-line big-endian guest stores. */
+ void vm_write8(uint64_t addr, uint8_t v)

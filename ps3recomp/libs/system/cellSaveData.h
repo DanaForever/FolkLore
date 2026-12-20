@@ -66,6 +66,13 @@ s32 cellSaveData_set_scratch_region(u32 base, u32 size);
 #define CELL_SAVEDATA_CBRESULT_ERR_NODATA   (-4)
 #define CELL_SAVEDATA_CBRESULT_ERR_INVALID  (-5)
 
+/* What the list calls return when the player goes back */
+#define CELL_SAVEDATA_RET_CANCEL        1
+
+/* Where a list shows the title's entry for a new save */
+#define CELL_SAVEDATA_ICONPOS_HEAD      0
+#define CELL_SAVEDATA_ICONPOS_TAIL      1
+
 /* Sort types */
 #define CELL_SAVEDATA_SORTTYPE_MODIFIEDTIME   0
 #define CELL_SAVEDATA_SORTTYPE_SUBTITLE       1
@@ -333,6 +340,40 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
                            u32 container, void* userdata);
 
 s32 cellSaveDataDelete2(u32 container);
+
+/* ---------------------------------------------------------------------------
+ * The list, shown by the host
+ *
+ * On the console the system shows the saves that a title's list callback
+ * answers cellSaveDataListSave2 or cellSaveDataListLoad2 with, has the player
+ * choose one of them (or the title's entry for a new one), asks before it
+ * loads or overwrites, and says how it went. A host does that with these two
+ * calls, made on the title's own thread, which waits for them the way it
+ * waits for the console's list. Without them the choice is made by itself
+ * (dispatch_func_select), as it is while PS3_SAVEDATA_SELECT names a save.
+ * -----------------------------------------------------------------------*/
+typedef struct CellSaveDataHostEntry {
+    char dirName[CELL_SAVEDATA_DIRNAME_SIZE];
+    int  isNew;                 /* the title's entry for a new save: nothing is there yet */
+    const char* newTitle;       /* the title's name (UTF-8) and picture (PNG) for it, NULL without */
+    const void* newIcon;
+    u32  newIconSize;
+} CellSaveDataHostEntry;
+
+typedef struct CellSaveDataHostList {
+    int  isSave;
+    const char* saveRoot;       /* the folder that holds the entries' folders */
+    const CellSaveDataHostEntry* entries;
+    u32  entryCount;            /* 0: there is nothing to load */
+    u32  focused;               /* the entry the title wants the cursor on */
+} CellSaveDataHostList;
+
+/* The entry the player chose, or -1: they went back. */
+typedef int (*CellSaveDataHostPick)(const CellSaveDataHostList* list);
+/* The chosen save has been written or read. `result` is what the title gets;
+ * `quiet`: it wants no word about it (CELL_SAVEDATA_CBRESULT_OK_LAST_NOCONFIRM). */
+typedef void (*CellSaveDataHostDone)(int isSave, s32 result, int quiet);
+void cellSaveData_set_host_list(CellSaveDataHostPick pick, CellSaveDataHostDone done);
 
 /* Old / non-_2 variants from earlier SDK builds — same semantics. */
 s32 cellSaveDataAutoSave(u32 version, const char* dirName,

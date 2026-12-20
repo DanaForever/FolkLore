@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <system_error>
 
 namespace
@@ -26,6 +27,24 @@ namespace
 
     constexpr int kMaxSlot = 9999;
     const char* const kSelectVariable = "PS3_SAVEDATA_SELECT";
+    const char* const kFolderBelowBase = "\\gamedata\\dev_hdd0\\home\\00000001\\savedata";
+
+    /* The runtime's own folder (engineSaveSlotUseFolder), "" without one. */
+    std::mutex folderLock;
+    std::string folderInUse;
+
+    /* The folder that gamedata is in, and deleted_saves beside it. */
+    std::string baseFolder()
+    {
+        const std::string folder = engineSaveSlotFolder();
+        const std::string below = kFolderBelowBase;
+        if (folder.size() > below.size() &&
+            _stricmp(folder.c_str() + folder.size() - below.size(), below.c_str()) == 0)
+        {
+            return folder.substr(0, folder.size() - below.size());
+        }
+        return engineDataDirectory();
+    }
 
     std::string directoryPrefix()
     {
@@ -159,10 +178,10 @@ namespace
         const unsigned long long ticks = ((unsigned long long)attributes.ftLastWriteTime.dwHighDateTime << 32) |
                                          attributes.ftLastWriteTime.dwLowDateTime;
         seconds = (long long)(ticks / 10000000ull) - 11644473600ll;
-        FILETIME localTime;
+        SYSTEMTIME universal;
         SYSTEMTIME clock;
-        if (!FileTimeToLocalFileTime(&attributes.ftLastWriteTime, &localTime) ||
-            !FileTimeToSystemTime(&localTime, &clock))
+        if (!FileTimeToSystemTime(&attributes.ftLastWriteTime, &universal) ||
+            !SystemTimeToTzSpecificLocalTime(nullptr, &universal, &clock))
         {
             return false;
         }
@@ -402,7 +421,19 @@ namespace
 
 std::string engineSaveSlotFolder()
 {
-    return engineDataDirectory() + "\\gamedata\\dev_hdd0\\home\\00000001\\savedata";
+    std::lock_guard<std::mutex> guard(folderLock);
+    return folderInUse.empty() ? engineDataDirectory() + kFolderBelowBase : folderInUse;
+}
+
+void engineSaveSlotUseFolder(const std::string& folder)
+{
+    char full[MAX_PATH * 4];
+    const DWORD length = GetFullPathNameA(folder.c_str(), (DWORD)sizeof(full), full, nullptr);
+    std::lock_guard<std::mutex> guard(folderLock);
+    if (length > 0 && length < sizeof(full))
+    {
+        folderInUse.assign(full, length);
+    }
 }
 
 std::string engineSaveSlotDirectoryName(int number)
@@ -414,9 +445,16 @@ std::string engineSaveSlotDirectoryName(int number)
 
 SaveSlot engineSaveSlotRead(int number)
 {
-    SaveSlot slot;
+    SaveSlot slot = engineSaveSlotReadDirectory(engineSaveSlotDirectoryName(number));
     slot.number = number;
-    slot.directoryName = engineSaveSlotDirectoryName(number);
+    return slot;
+}
+
+SaveSlot engineSaveSlotReadDirectory(const std::string& directoryName)
+{
+    SaveSlot slot;
+    slot.number = slotNumberOf(directoryName);
+    slot.directoryName = directoryName;
     slot.folder = engineSaveSlotFolder() + "\\" + slot.directoryName;
     std::vector<std::pair<std::string, std::string>> values;
     if (!readSfoText(slot.folder + "\\PARAM.SFO", values))
@@ -587,8 +625,13 @@ std::string engineSaveSlotDuplicate(int number, int* newSlot)
         *newSlot = copyNumber;
     }
     std::fprintf(stderr, "[saves] slot %d duplicated into slot %d\n", number, copyNumber);
-    return "Slot " + std::to_string(number) + " duplicated into slot " + std::to_string(copyNumber) +
-           ". The game still uses slot " + std::to_string(number) + "; press Use on slot " +
+    const std::string done =
+        "Slot " + std::to_string(number) + " duplicated into slot " + std::to_string(copyNumber) + ".";
+    if (engineSettings().saveList)
+    {
+        return done + " The game's list has both.";
+    }
+    return done + " The game still uses slot " + std::to_string(number) + "; press Use on slot " +
            std::to_string(copyNumber) + " to play the copy.";
 }
 
@@ -622,7 +665,7 @@ std::string engineSaveSlotDelete(int number)
     {
         return "Slot " + std::to_string(number) + " has no save.";
     }
-    const std::string bin = engineDataDirectory() + "\\deleted_saves";
+    const std::string bin = baseFolder() + "\\deleted_saves";
     const std::string destination = bin + "\\" + timeStampNow() + "-" + slot.directoryName;
     std::error_code error;
     fs::create_directories(bin, error);
@@ -648,10 +691,22 @@ std::string engineSaveSlotDelete(int number)
 
 void engineSaveSlotApplyEnvironment()
 {
-    const char* existing = std::getenv(kSelectVariable);
-    if (existing && *existing)
+    if (std::getenv("FOLKLORE_LAUNCHER"))       /* the run itself: it was started in the folder the game works in */
+    {
+        engineSaveSlotUseFolder(std::string(".") + kFolderBelowBase);
+    }
+    /* Not getenv: the runtime keeps the first answer that gives, and here that
+     * would be "not set" for the rest of the run. */
+    char existing[64] = {};
+    if (GetEnvironmentVariableA(kSelectVariable, existing, (DWORD)sizeof(existing)) && existing[0])
     {
         std::fprintf(stderr, "[saves] save slot: %s (from the environment)\n", existing);
+        return;
+    }
+    if (engineSettings().saveList)
+    {
+        std::fprintf(stderr, "[saves] the save is chosen in the game (%zu in %s)\n", engineSaveSlotList().size(),
+                     engineSaveSlotFolder().c_str());
         return;
     }
     const std::string directory = engineSaveSlotDirectoryName(engineSettings().saveSlot);

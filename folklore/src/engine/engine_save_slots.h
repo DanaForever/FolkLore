@@ -1,15 +1,14 @@
 /*
- * engine_save_slots.h -- save slots, chosen in the launcher before the game
- * starts.
+ * engine_save_slots.h -- the game's saves, as slots.
  *
- * Folklore keeps each save in its own directory, <title id>-SAVEDATA-NNNN
- * (a PS3 shows them in a list and the player picks one; RPCS3 and a PS3
- * keep several). The port has no such list, so the game used to load and
- * overwrite whichever came first. A slot is one of those directories: the
- * save_slot setting names it, the bootstrap passes it to the runtime as
- * PS3_SAVEDATA_SELECT, and the game then sees only that directory when it
- * loads and writes only that one when it saves (patches/0086). An empty
- * slot is a new game.
+ * Folklore keeps each save in its own directory, <title id>-SAVEDATA-NNNN.
+ * A slot is one of those directories. A PS3 shows them in a list and the
+ * player picks one, and so does the port (engine_save_dialog). With that
+ * turned off (save_list = 0) the slot is chosen in the launcher before the
+ * game starts: the save_slot setting names it, the bootstrap passes it to the
+ * runtime as PS3_SAVEDATA_SELECT, and the game then sees only that directory
+ * when it loads and writes only that one when it saves (patches/0086). An
+ * empty slot is a new game.
  *
  * Each slot's PARAM.SFO says where and when it was saved (SUB_TITLE: the
  * character, realm and area; DETAIL: both characters' chapters and the play
@@ -43,6 +42,11 @@ struct SaveSlot
  * 00000001\savedata. */
 std::string engineSaveSlotFolder();
 
+/* The folder the runtime has the game's saves in, which goes by the folder
+ * the game was started in (run.ps1 starts it in the project folder, whatever
+ * the data folder is): for all of these calls from now on. */
+void engineSaveSlotUseFolder(const std::string& folder);
+
 /* <title id>-SAVEDATA-NNNN for slot `number`. */
 std::string engineSaveSlotDirectoryName(int number);
 
@@ -51,6 +55,10 @@ std::vector<SaveSlot> engineSaveSlotList();
 
 /* One slot, whether or not it has a save. */
 SaveSlot engineSaveSlotRead(int number);
+
+/* The same for a directory of the save folder by its name; its number is -1
+ * when it is not one of this game's slots. */
+SaveSlot engineSaveSlotReadDirectory(const std::string& directoryName);
 
 /* The lowest slot number without a save. */
 int engineSaveSlotNextFree();
@@ -76,6 +84,7 @@ std::string engineSaveSlotExport(int number, const std::string& destinationFolde
  * report for the player. */
 std::string engineSaveSlotDelete(int number);
 
-/* Tell the runtime which save directory to use (PS3_SAVEDATA_SELECT),
- * unless the environment already names one. Called by the bootstrap. */
+/* Without the list in the game, tell the runtime which save directory to use
+ * (PS3_SAVEDATA_SELECT), unless the environment already names one. Called by
+ * the bootstrap. */
 void engineSaveSlotApplyEnvironment();

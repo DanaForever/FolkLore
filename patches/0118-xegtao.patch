@@ -1,0 +1,2146 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -78,6 +78,7 @@ void rsx_live_draw_frame_starts(u32 f) { (void)f; }
+ void rsx_live_draw_frame_ready(u32 f) { (void)f; }
+ void rsx_live_draw_stop_display(void) {}
+ void rsx_live_draw_set_scene_shade(const char* h) { (void)h; }
++void rsx_live_draw_set_gtao(float r, float f, float t) { (void)r; (void)f; (void)t; }
+ void rsx_live_draw_set_repeat_draws(int e) { (void)e; }
+ void rsx_live_draw_set_sharpening(u32 p) { (void)p; }
+ void rsx_live_draw_set_ps_replacement(u64 h, const char* s) { (void)h; (void)s; }
+@@ -249,7 +250,10 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+ #define SRV_FG_MADE       (SRV_CPU_HEAP_SLOTS + 24)
+ #define UAV_FG_INPUT      (SRV_CPU_HEAP_SLOTS + 25)
+ #define UAV_FG_MADE       (SRV_CPU_HEAP_SLOTS + 26)
+-#define SRV_CPU_HEAP_TOTAL (SRV_CPU_HEAP_SLOTS + 27)
++/* Ambient occlusion (rsx_live_draw_ao.h): two sets of textures. */
++#define LD_AO_SLOTS       18u
++#define SRV_AO_BASE       (SRV_CPU_HEAP_SLOTS + 27)
++#define SRV_CPU_HEAP_TOTAL (SRV_AO_BASE + 2u * LD_AO_SLOTS)
+ /* RTVs after the back buffers' and the surfaces': SMAA's three, the shadow
+  * masks' two, HDR's two, DLSS's one, frame generation's one and its finished
+  * frames' six. */
+@@ -313,6 +317,7 @@ typedef struct {
+     u32 dlss_picture;         /* the last of the game's frames (g.dlss_picture) that drew 3D into it, 0: none */
+     u32 dlss_zslot;           /* ... and the depth buffer it was drawn with (zdepth_get) */
+     u32 dlss_flat;            /* the last of them that began with something flat in it */
++    u32 occluded;             /* the scene in it has XeGTAO's ambient occlusion (ld_ao_take_step) */
+     float clear_colour[4];    /* what it was last cleared to */
+     u32 hdr_stage;            /* with a float scene: LD_HDR_STAGE_*, since the draws of frame hdr_frame */
+     u32 hdr_frame;
+@@ -693,6 +698,12 @@ static LONG g_ld_skipped_at_present = 0;
+ /* HLSL that shades the scene before DLSS (rsx_live_draw_set_scene_shade). */
+ static void* volatile g_ld_scene_shade = NULL;
+ #define LD_DLSS_SCENE_DEFINES "#define LD_SCENE_SQUEEZE fp_alpha.y\n#define LD_SCENE_UPSCALED (fp_alpha.w > 0.5)\n"
++/* XeGTAO (rsx_live_draw_set_gtao): how far it reaches, 0 for off, and the
++ * distances it goes out between, as the bits of floats. */
++static volatile LONG g_ld_ao_radius = 0;
++static volatile LONG g_ld_ao_fade_from = 0;
++static volatile LONG g_ld_ao_fade_to = 0;
++#define LD_AO_SCENE_DEFINE "#define LD_SCENE_OCCLUDED (fp_alpha.z > 0.5)\n"
+ static u64 g_ld_repeat_hits = 0;
+ static volatile LONG g_ld_pso_jobs_pending = 0;
+ static volatile LONG g_ld_pso_jobs_done = 0;
+@@ -2931,6 +2942,16 @@ void rsx_live_draw_set_scene_shade(const char* hlsl)
+     InterlockedExchangePointer(&g_ld_scene_shade, (void*)hlsl);
+ }
+ 
++void rsx_live_draw_set_gtao(float radius, float fadeFrom, float fadeTo)
++{
++    const float values[3] = {fadeFrom, fadeTo, radius};
++    LONG bits[3];
++    memcpy(bits, values, sizeof(bits));
++    InterlockedExchange(&g_ld_ao_fade_from, bits[0]);
++    InterlockedExchange(&g_ld_ao_fade_to, bits[1]);
++    InterlockedExchange(&g_ld_ao_radius, bits[2]);
++}
++
+ static const char* ld_dlss_status_text(void);
+ int rsx_live_draw_get_dlss(const char** status)
+ {
+@@ -3068,17 +3089,19 @@ static int ld_apply_ps_replacement(char* hlsl, size_t capacity)
+             /* Replacements that size things by the 2x-wide scene learn
+              * whether it is at screen width (LD_SCENE_SQUEEZE: the picture's
+              * width over the scene's, 0.5 by default). */
+-            static const char kScreenWidthDefine[] = "#define LD_SCENE_SQUEEZE 1.0\n";
++            static const char kScreenWidthDefine[] = "#define LD_SCENE_SQUEEZE 1.0\n" LD_AO_SCENE_DEFINE;
+             /* With DLSS both that and whether DLSS has already made the
+              * render-scale picture of it, shading included
+              * (rsx_live_draw_set_scene_shade), change from frame to frame:
+-             * ld_dlss_scene_options puts them beside the alpha reference. */
+-            static const char kUpscaledDefine[] = LD_DLSS_SCENE_DEFINES;
+-            const char* define = g.dlss_w ? kUpscaledDefine : kScreenWidthDefine;
++             * ld_dlss_scene_options puts them beside the alpha reference. So
++             * does ld_ao_scene_options with whether XeGTAO has been over it. */
++            static const char kUpscaledDefine[] = LD_DLSS_SCENE_DEFINES LD_AO_SCENE_DEFINE;
++            const char* define = g.dlss_w                         ? kUpscaledDefine
++                                 : ld_scene_screen_width_active() ? kScreenWidthDefine
++                                                                  : LD_AO_SCENE_DEFINE;
+             const size_t defineLength = strlen(define);
+             const size_t replacementLength = strlen(hlsl);
+-            if ((g.dlss_w || ld_scene_screen_width_active()) && strstr(hlsl, "LD_SCENE_SQUEEZE") &&
+-                replacementLength + defineLength + 1u <= capacity)
++            if (strstr(hlsl, "LD_SCENE_SQUEEZE") && replacementLength + defineLength + 1u <= capacity)
+             {
+                 memmove(hlsl + defineLength, hlsl, replacementLength + 1u);
+                 memcpy(hlsl, define, defineLength);
+@@ -8898,7 +8921,7 @@ static ID3D12PipelineState* get_pso(
+     int sceneReader = 0;
+     if (fi > 0 && ld_apply_ps_replacement(ps_hlsl, sizeof(ps_hlsl)))
+     {
+-        sceneReader = strstr(ps_hlsl, LD_DLSS_SCENE_DEFINES) != NULL;
++        sceneReader = strstr(ps_hlsl, LD_AO_SCENE_DEFINE) != NULL;
+     }
+     if (fi > 0 && ld_scale_wpos(ps_hlsl, sizeof(ps_hlsl), rs.draw_scale, rs.draw_scale_x) < 0)
+         fi = -1;
+@@ -12755,6 +12778,8 @@ static void ld_frame_tally_note(u64 key, u32 vertices, u32 target)
+     g_ld_frame_tally_overflow++;
+ }
+ 
++#include "rsx_live_draw_ao.h"
++
+ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ {
+     (void)user; (void)r;
+@@ -13540,10 +13565,12 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         else
+             g_ld_vtex_unsupported++;
+     }
++    const u32 occlusionStep = ld_ao_before_draw(target, current_zslot, surf_used, n_surf_used);
+     const int toneMapScene = ld_hdr_before_draw(target, surf_used, n_surf_used);
+     const int makePicture = ld_fg_ui_begins(target, n_surf_used);
+     const u32 upscaledSource = ld_dlss_scene_source(target, surf_used, n_surf_used);
+-    const u32 required_srv_tables = 1u + (vtex_mask != 0) + (toneMapScene ? 1u : 0u) + (makePicture ? LD_FG_TABLES : 0u) +
++    const u32 required_srv_tables = 1u + (vtex_mask != 0) + (occlusionStep ? LD_AO_TABLES : 0u) + (toneMapScene ? 1u : 0u) +
++                                    (makePicture ? LD_FG_TABLES : 0u) +
+                                     (upscaledSource != LD_INVALID_SURFACE ? LD_DLSS_TABLES : 0u);
+     if (g.srv_ring_used + required_srv_tables > ld_srv_end() ||
+         sampler_table_needs_flush(smp_slots)) {
+@@ -13557,6 +13584,18 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         g_ld_ring_epoch++;
+     }
+     g_ld_draw_perf.bindTicks += ld_perf_ticks() - bindBegin;
++    if (occlusionStep)
++    {
++        ld_ao_take_step(occlusionStep);
++        for (u32 u = 0; u < SRV_TABLE_SIZE; u++)
++        {
++            if (slots[u] == SRV_FEEDBACK_BASE + target)
++            {
++                surface_feedback_srv(target);   /* the copy of it was made before */
++                break;
++            }
++        }
++    }
+     if (toneMapScene)
+     {
+         ld_hdr_tone_map_scene(target);
+@@ -13585,6 +13624,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         ld_dlss_scene_options(ps_cb_offset, sceneUpscaled, surf_used, n_surf_used);
+         ld_dlss_follow_draw(target, current_zslot, surf_used, n_surf_used);
+     }
++    ld_ao_scene_options(ps_cb_offset, surf_used, n_surf_used);
+     const int dlssJittered = ld_dlss_jitter_draw(target);
+ 
+     D3D12_RESOURCE_BARRIER bar = {0};
+@@ -13659,6 +13699,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         xf[5] = -((vp.translate[1] - Hv * 0.5f) / (Hv * 0.5f));
+         xf[6] = vp.translate[2];
+     }
++    ld_ao_follow_draw(target, xf, surf_used, n_surf_used);
+     if (dlssJittered)
+     {
+         xf[4] += g_ld_dlss.jitterClip[0];
+@@ -14114,6 +14155,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+         ld_dlss_follow_clear(target);
+         ld_fg_overwritten(target);
+         g.surfaces[target].hdr_stage = LD_HDR_STAGE_PLAIN;
++        g.surfaces[target].occluded = 0;
+         /* A reduced-size surface's render-scale twin (surface_t.raised) is
+          * the same guest memory: clear it too, so neither keeps a picture
+          * from before the clear. */
+@@ -14131,12 +14173,17 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+             ld_surface_note_write(twinIndex, LD_SURFACE_WRITE_CLEAR);
+             memcpy(g.surfaces[twinIndex].clear_colour, col, sizeof(col));
+             g.surfaces[twinIndex].hdr_stage = LD_HDR_STAGE_PLAIN;
++            g.surfaces[twinIndex].occluded = 0;
+             ld_dlss_follow_clear(twinIndex);
+         }
+     }
+     if ((mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) && g.depth) {
+         rsx_dsp_surface sf;
+         rsx_dsp_get_surface(&g.rsx, &sf);
++        if (mask & RSX_CLEAR_DEPTH)
++        {
++            ld_ao_follow_clear(sf.zeta_location, sf.zeta_offset);
++        }
+         const u32 zslot = zdepth_get(sf.zeta_location, sf.zeta_offset,
+                                      sf.clip_w, sf.clip_h);
+         D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsv_handle(zslot);
+@@ -17148,6 +17195,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+     g.upload_used = ld_upload_base();
+     ld_rings_reset();
+     ld_dlss_start();
++    ld_ao_radius();                      /* begins building its shaders when it is on */
+ 
+     static const u8 white[4] = {255, 255, 255, 255};
+     g.white_tex = create_texture_rgba(white, 1, 1);
+@@ -19820,6 +19868,7 @@ void rsx_live_draw_shutdown(void)
+     }
+     ld_pso_jobs_wait();
+     ld_fg_stop();
++    ld_ao_stop();
+     ld_dlss_stop();
+     for (u32 i = 0; i < g.n_psos; i++) if (g.psos[i].pso) g.psos[i].pso->lpVtbl->Release(g.psos[i].pso);
+     for (u32 variant = 0; variant < 3; variant++)
+diff --git a/libs/video/rsx_live_draw.h b/libs/video/rsx_live_draw.h
+--- a/libs/video/rsx_live_draw.h
++++ b/libs/video/rsx_live_draw.h
+@@ -239,6 +239,15 @@ void rsx_live_draw_stop_display(void);
+  * resolve (rsx_live_draw_set_ps_replacement) has LD_SCENE_UPSCALED defined
+  * when the scene it reads has been through all of this. */
+ void rsx_live_draw_set_scene_shade(const char* hlsl);
++/* Intel's XeGTAO (rsx_live_draw_ao.h): ambient occlusion over the solid part
++ * of the 3D scene, worked out from its depth and applied before its smoke,
++ * glows and shadows are drawn over it. `radius`: how far surfaces darken each
++ * other, in the units the title's world is made in (about half a metre is
++ * right); 0 for none. It goes out between the distances `fadeFrom` and
++ * `fadeTo`, or not at all when they are the same. Live. A replacement of the
++ * resolve has LD_SCENE_OCCLUDED defined when the scene it reads has been
++ * through this, so that it need not shade it again. */
++void rsx_live_draw_set_gtao(float radius, float fadeFrom, float fadeTo);
+ /* Repeat draws: a draw whose state is the previous draw's apart from its
+  * transform constants reuses that draw's upload, pipeline and tables (1, the
+  * default) or goes through the whole draw path again (0). Live. */
+diff --git a/libs/video/rsx_live_draw_ao.h b/libs/video/rsx_live_draw_ao.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_live_draw_ao.h
+@@ -0,0 +1,1024 @@
++/*
++ * rsx_live_draw_ao.h -- XeGTAO, Intel's ambient occlusion, for the live D3D12
++ * renderer. A part of rsx_live_draw.c, which includes it once and whose static
++ * state it uses; Intel's shader itself is in rsx_xegtao_data.h.
++ *
++ * Ambient occlusion darkens a scene where surfaces meet or stand close
++ * together, worked out from its depth buffer. Where in the frame it is applied
++ * matters as much as how. Folklore starts every scene with a clear of its
++ * buffers and then draws everything that has a depth: the place itself, then
++ * grass and leaves, then people and furniture. Only after that come the tint of
++ * the shadows and the smoke and glows, which write no depth and lie over
++ * everything. So the occlusion goes in between, at the first draw that is flat,
++ * writes no depth or reads the scene as a texture (ld_ao_before_draw). That is
++ * once a scene, and the next one starts with the next clear of the same depth
++ * buffer -- a comic page has several in one frame.
++ *
++ * Grass and leaves are flat cards that their texture's alpha cuts a shape out
++ * of. Taken for solid, they turn into dark boards. So the occlusion is worked
++ * out as if they were not there, from a depth of its own without them
++ * (LD_AO_DEPTH, see ld_ao_state.cards), and where a card is what one sees, the
++ * picture stays as it is.
++ *
++ * XeGTAO works with distances, so the projection is taken from the vertex
++ * constants the scene is drawn with, as most of its draws have it
++ * (ld_ao_follow_draw). With DLSS its noise changes every frame and is smoothed
++ * out along with everything else; without DLSS it stands still and is blurred
++ * once more.
++ *
++ * The last pass turns the occlusion into what each pixel is multiplied by.
++ * Light that bounces between surfaces fills up part of the dark again, more
++ * between bright ones: that is GTAO's own formula, with the picture's colour
++ * standing in for the surface's. What shines brighter than white (with HDR) is
++ * a light rather than lit by one and keeps its brightness; so does what one can
++ * see through (a window pane, water).
++ *
++ * Its shaders take a moment to build, and seconds while the game's own for a new
++ * place are being built as well, so that happens in the background
++ * (ld_ao_build). Until they are ready, scenes go without.
++ */
++#include "rsx_xegtao_data.h"
++
++/* Descriptor tables ld_ao_take_step takes. */
++#define LD_AO_TABLES 4u
++/* In a table: t0-t7, then u0-u7. */
++#define LD_AO_UAV_IN_TABLE 8u
++
++enum {
++    LD_AO_FETCH,              /* the scene's depth with square pixels */
++    LD_AO_ADD,                /* ... put in place of LD_AO_DEPTH where it is nearer than LD_AO_BEFORE */
++    LD_AO_PREFILTER,          /* distances, and smaller copies of them */
++    LD_AO_MAIN,               /* the occlusion, and where edges are */
++    LD_AO_DENOISE,            /* a blur that stops at edges */
++    LD_AO_DENOISE_LAST,
++    LD_AO_SHADE,              /* what to multiply the scene by */
++    LD_AO_PASSES
++};
++
++enum {
++    LD_AO_DEPTH,              /* what is solid, as a depth buffer holds it */
++    LD_AO_BEFORE,             /* the depth of everything when the last cards had been drawn */
++    LD_AO_DISTANCE,           /* LD_AO_DEPTH as distances, five sizes */
++    LD_AO_TERM0,              /* the occlusion, from pass to pass */
++    LD_AO_TERM1,
++    LD_AO_EDGES,
++    LD_AO_FACTOR,
++    LD_AO_TEXTURES
++};
++#define LD_AO_MIPS 5u
++
++/* Descriptors of one set of textures, from SRV_AO_BASE + set * LD_AO_SLOTS:
++ * the SRVs, the UAVs, and the UAVs of the smaller distances. */
++#define LD_AO_UAV_SLOT  LD_AO_TEXTURES
++#define LD_AO_MIP_SLOT  (2u * LD_AO_TEXTURES - 1u)   /* + mip, from 1 */
++
++/* Root constants: XeGTAO's own, then ours. */
++typedef struct {
++    s32 size[2];
++    float pixelSize[2];
++    float depthUnpack[2];
++    float tanHalfFov[2];
++    float ndcToViewMul[2];
++    float ndcToViewAdd[2];
++    float ndcToViewMulPixel[2];
++    float radius;
++    float falloffRange;
++    float radiusMultiplier;
++    float padding;
++    float finalPower;
++    float denoiseBlurBeta;
++    float sampleDistributionPower;
++    float thinOccluderCompensation;
++    float depthMipSamplingOffset;
++    s32 noiseIndex;
++    float fadeFrom;
++    float fadeTo;
++    u32 squeeze;
++    u32 unused;
++} ld_ao_constants;
++
++typedef struct {
++    u32 width, height;        /* 0: not made */
++    u32 usedAt;               /* ld_ao_state.steps when it was last used */
++    ID3D12Resource* textures[LD_AO_TEXTURES];   /* at rest readable by compute shaders, LD_AO_FACTOR by pixel ones */
++} ld_ao_images;
++
++/* ld_ao_state.stage */
++enum {
++    LD_AO_IDLE,               /* not wanted so far */
++    LD_AO_BUILDING,
++    LD_AO_READY,
++    LD_AO_FAILED              /* it could not be set up: not tried again */
++};
++
++/* ld_ao_state.kind */
++enum {
++    LD_AO_OVERLAY,            /* nothing that has a depth of its own */
++    LD_AO_SOLID,
++    LD_AO_CARD
++};
++
++/* ld_ao_state.cards */
++enum {
++    LD_AO_NO_CARDS,           /* none drawn yet */
++    LD_AO_IN_CARDS,           /* LD_AO_DEPTH holds the scene without them */
++    LD_AO_AFTER_CARDS         /* ... without what came after them, too, which is what is nearer than LD_AO_BEFORE */
++};
++
++/* ld_ao_state.outcome */
++enum {
++    LD_AO_PENDING,
++    LD_AO_APPLIED,
++    LD_AO_LEFT_OUT            /* it did not work out for this scene */
++};
++
++/* What is to be done before a draw is made. */
++enum {
++    LD_AO_NOTHING,
++    LD_AO_CARDS_BEGIN,
++    LD_AO_CARDS_END,
++    LD_AO_APPLY
++};
++/* A scene that changes between cards and the rest more often than this is
++ * taken as it then comes: every change costs a copy of the depth buffer. */
++#define LD_AO_MOST_CHANGES 8u
++
++typedef struct {
++    volatile LONG stage;
++    ID3D12RootSignature* signature;
++    ID3D12PipelineState* passes[LD_AO_PASSES];
++    ID3D12PipelineState* apply[2];    /* into an 8-bit scene, into a float one */
++    /* With DLSS a scene buffer has two sizes (surface_t.raised). */
++    ld_ao_images images[2];
++    /* The scene being drawn. */
++    u32 frame;                /* g_ld_frames it belongs to */
++    u32 depthSlot;            /* its depth buffer, in g.zdepths, + 1; 0: nothing drawn yet */
++    u32 surface;              /* where its colour goes, in g.surfaces, + 1 */
++    u32 cards;
++    u32 changes;              /* ... of that */
++    u32 kind;                 /* what the draw being made is */
++    u32 outcome;
++    float projection[4];      /* ld_ao_projection: what most draws so far agree on ... */
++    u32 votes;                /* ... and by how many */
++    u32 steps;                /* counts the ones taken */
++    u32 lateDraws;            /* for the [ao] log lines */
++} ld_ao_state;
++
++static ld_ao_state g_ld_ao;
++
++/* ---------------------------------------------------------------------------
++ * Shaders
++ * -----------------------------------------------------------------------*/
++static const char k_ld_ao_settings_hlsl[] =
++    "#define VA_SATURATE saturate\n"
++    "#define XE_GTAO_USE_HALF_FLOAT_PRECISION 0\n"
++    "#define XE_GTAO_FP32_DEPTHS\n"
++    "#define XE_GTAO_GENERATE_NORMALS_INPLACE\n";
++
++/* After Intel's text. The noise is the one of their sample (a Hilbert curve
++ * over the R2 sequence), the bounce from the paper it is all based on
++ * (Jimenez et al., "Practical Realtime Strategies for Accurate Indirect
++ * Occlusion", 2016). */
++static const char k_ld_ao_passes_hlsl[] =
++    "SamplerState pointClamp : register(s0);\n"
++    "cbuffer AoConstants : register(b0)\n"
++    "{\n"
++    "    GTAOConstants gtao;\n"
++    "    float2 fadeDistances;    /* the occlusion goes out between these two */\n"
++    "    uint squeeze;            /* the scene's texels across for each pixel here */\n"
++    "    uint unused;\n"
++    "};\n"
++    "Texture2D<float4> sceneDepth : register(t0);\n"
++    "Texture2D<float4> sceneColour : register(t1);\n"
++    "Texture2D<float> solidDepth : register(t2);         /* LD_AO_ADD: LD_AO_BEFORE */\n"
++    "Texture2D<lpfloat> distances : register(t3);\n"
++    "Texture2D<uint> term : register(t4);\n"
++    "Texture2D<lpfloat> edges : register(t5);\n"
++    "RWTexture2D<lpfloat> distanceOut0 : register(u0);   /* LD_AO_FETCH, LD_AO_ADD: a depth */\n"
++    "RWTexture2D<lpfloat> distanceOut1 : register(u1);\n"
++    "RWTexture2D<lpfloat> distanceOut2 : register(u2);\n"
++    "RWTexture2D<lpfloat> distanceOut3 : register(u3);\n"
++    "RWTexture2D<lpfloat> distanceOut4 : register(u4);\n"
++    "RWTexture2D<uint> termOut : register(u5);\n"
++    "RWTexture2D<unorm float> edgesOut : register(u6);\n"
++    "RWTexture2D<unorm float4> factorOut : register(u7);\n"
++    "[numthreads(8, 8, 1)]\n"
++    "void main(uint2 id : SV_DispatchThreadID, uint2 place : SV_GroupThreadID)\n"
++    "{\n"
++    "#if LD_AO_PASS == 0\n"
++    "    if (all(id < (uint2)gtao.ViewportSize))\n"
++    "    {\n"
++    "        distanceOut0[id] = sceneDepth[uint2(id.x * squeeze, id.y)].x;\n"
++    "    }\n"
++    "#elif LD_AO_PASS == 1\n"
++    "    const float now = sceneDepth[uint2(id.x * squeeze, id.y)].x;\n"
++    "    if (now < solidDepth[id])\n"
++    "    {\n"
++    "        distanceOut0[id] = now;\n"
++    "    }\n"
++    "#elif LD_AO_PASS == 2\n"
++    "    XeGTAO_PrefilterDepths16x16(id, place, gtao, solidDepth, pointClamp, distanceOut0, distanceOut1, distanceOut2,\n"
++    "                                distanceOut3, distanceOut4);\n"
++    "#elif LD_AO_PASS == 3\n"
++    "    const uint index = HilbertIndex(id.x, id.y) + 288u * (uint)gtao.NoiseIndex;\n"
++    "    const float2 noise = frac(0.5 + index * float2(0.75487766624669276005, 0.5698402909980532659114));\n"
++    "    XeGTAO_MainPass(id, LD_AO_SLICES, LD_AO_STEPS, noise, 0.0.xxx, gtao, distances, pointClamp, termOut, edgesOut);\n"
++    "#elif LD_AO_PASS == 4 || LD_AO_PASS == 5\n"
++    "    XeGTAO_Denoise(id * uint2(2, 1), gtao, term, edges, pointClamp, termOut, LD_AO_PASS == 5);\n"
++    "#else\n"
++    "    if (any(id >= (uint2)gtao.ViewportSize))\n"
++    "    {\n"
++    "        return;\n"
++    "    }\n"
++    "    const uint2 texel = uint2(id.x * squeeze, id.y);\n"
++    "    if (sceneDepth[texel].x < solidDepth[id])\n"
++    "    {\n"
++    "        factorOut[id] = 1.0;                            /* a card in front of it */\n"
++    "        return;\n"
++    "    }\n"
++    "    /* The game's surfaces hold display-encoded colour, above 1 with HDR.\n"
++    "     * Blending leaves 1 - a * (1 - a) in their alpha, 1 where nothing can\n"
++    "     * be seen through. */\n"
++    "    float4 colour = sceneColour[texel];\n"
++    "    if (squeeze > 1u)\n"
++    "    {\n"
++    "        colour = 0.5 * (colour + sceneColour[texel + uint2(1, 0)]);\n"
++    "    }\n"
++    "    const float away = XeGTAO_ScreenSpaceToViewSpaceDepth(solidDepth[id], gtao);\n"
++    "    const float strength = saturate((fadeDistances.y - away) / (fadeDistances.y - fadeDistances.x)) *\n"
++    "                           saturate(10.0 * colour.a - 8.0);\n"
++    "    const float visible = lerp(1.0, saturate((float)term[id] / 255.0), strength);\n"
++    "    const float3 surface = pow(saturate(colour.rgb), 2.2);\n"
++    "    const float3 cubic = 2.0404 * surface - 0.3324;\n"
++    "    const float3 square = -4.7951 * surface + 0.6417;\n"
++    "    const float3 plain = 2.7552 * surface + 0.6903;\n"
++    "    const float3 bounced = max(visible, ((visible * cubic + square) * visible + plain) * visible);\n"
++    "    const float shines = saturate(2.0 * (max(colour.r, max(colour.g, colour.b)) - 1.0));\n"
++    "    factorOut[id] = float4(pow(saturate(lerp(bounced, 1.0, shines)), 1.0 / 2.2), 1.0);\n"
++    "#endif\n"
++    "}\n";
++
++static const char k_ld_ao_apply_vs_hlsl[] =
++    "float4 main(uint vertex : SV_VertexID) : SV_Position\n"
++    "{\n"
++    "    return float4((float)((vertex << 1) & 2u) * 2.0 - 1.0, 1.0 - (float)(vertex & 2u) * 2.0, 0.0, 1.0);\n"
++    "}\n";
++
++static const char k_ld_ao_apply_ps_hlsl[] =
++    "Texture2D<float4> factor : register(t6);\n"
++    "cbuffer AoConstants : register(b0)\n"
++    "{\n"
++    "    uint2 size;              /* of the factor: the first of GTAOConstants */\n"
++    "    float2 pixelSize;\n"
++    "    float4 gtao[5];\n"
++    "    float2 fadeDistances;\n"
++    "    uint squeeze;\n"
++    "};\n"
++    "float4 main(float4 position : SV_Position) : SV_Target\n"
++    "{\n"
++    "    /* A scene twice as wide as the screen can have an odd column left over. */\n"
++    "    return factor[uint2(min((uint)position.x / squeeze, size.x - 1u), (uint)position.y)];\n"
++    "}\n";
++
++/* ---------------------------------------------------------------------------
++ * Set-up
++ * -----------------------------------------------------------------------*/
++
++/* A number from the environment, for trying things out. */
++static float ld_ao_option(const char* name, float otherwise)
++{
++    const char* text = getenv(name);
++    return text && *text ? (float)atof(text) : otherwise;
++}
++
++static ID3D12PipelineState* ld_ao_compute_pipeline(u32 pass)
++{
++    /* Directions around a pixel, and steps along each: XeGTAO's low, medium,
++     * high (its default) and ultra. */
++    static const u32 qualities[4][2] = {{1, 2}, {2, 2}, {3, 3}, {9, 3}};
++    const u32 quality = (u32)ld_ao_option("LD_AO_QUALITY", 2.0f) & 3u;
++    char options[96];
++    snprintf(options, sizeof(options), "#define LD_AO_PASS %u\n#define LD_AO_SLICES %u\n#define LD_AO_STEPS %u\n", pass,
++             qualities[quality][0], qualities[quality][1]);
++    const size_t length = strlen(options) + sizeof(k_ld_ao_settings_hlsl) + sizeof(k_xegtao_hlsl) +
++                          sizeof(k_ld_ao_passes_hlsl);
++    char* source = (char*)malloc(length);
++    if (!source)
++    {
++        return NULL;
++    }
++    snprintf(source, length, "%s%s%s%s", options, k_ld_ao_settings_hlsl, k_xegtao_hlsl, k_ld_ao_passes_hlsl);
++    ID3DBlob* shader = ld_dlss_compile(source, "main", "cs_5_0", 'C');
++    free(source);
++    if (!shader)
++    {
++        return NULL;
++    }
++    D3D12_COMPUTE_PIPELINE_STATE_DESC description;
++    memset(&description, 0, sizeof(description));
++    description.pRootSignature = g_ld_ao.signature;
++    description.CS.pShaderBytecode = shader->lpVtbl->GetBufferPointer(shader);
++    description.CS.BytecodeLength = shader->lpVtbl->GetBufferSize(shader);
++    ID3D12PipelineState* pipeline = NULL;
++    if (FAILED(g.dev->lpVtbl->CreateComputePipelineState(g.dev, &description, &IID_ID3D12PipelineState,
++                                                         (void**)&pipeline)))
++    {
++        pipeline = NULL;
++    }
++    shader->lpVtbl->Release(shader);
++    return pipeline;
++}
++
++/* The draw that multiplies the scene by LD_AO_FACTOR. LD_AO_VIEW=1 shows the
++ * factor itself instead, darkened so that the game's bloom leaves it alone. */
++static ID3D12PipelineState* ld_ao_apply_pipeline(DXGI_FORMAT format)
++{
++    ID3DBlob* vertexShader = ld_dlss_compile(k_ld_ao_apply_vs_hlsl, "main", "vs_5_0", 'V');
++    ID3DBlob* pixelShader = ld_dlss_compile(k_ld_ao_apply_ps_hlsl, "main", "ps_5_0", 'P');
++    ID3D12PipelineState* pipeline = NULL;
++    if (vertexShader && pixelShader)
++    {
++        D3D12_GRAPHICS_PIPELINE_STATE_DESC description;
++        memset(&description, 0, sizeof(description));
++        description.pRootSignature = g_ld_ao.signature;
++        description.VS.pShaderBytecode = vertexShader->lpVtbl->GetBufferPointer(vertexShader);
++        description.VS.BytecodeLength = vertexShader->lpVtbl->GetBufferSize(vertexShader);
++        description.PS.pShaderBytecode = pixelShader->lpVtbl->GetBufferPointer(pixelShader);
++        description.PS.BytecodeLength = pixelShader->lpVtbl->GetBufferSize(pixelShader);
++        D3D12_RENDER_TARGET_BLEND_DESC* blend = &description.BlendState.RenderTarget[0];
++        const int view = ld_ao_option("LD_AO_VIEW", 0.0f) != 0.0f;
++        blend->BlendEnable = TRUE;
++        blend->SrcBlend = view ? D3D12_BLEND_BLEND_FACTOR : D3D12_BLEND_ZERO;
++        blend->DestBlend = view ? D3D12_BLEND_ZERO : D3D12_BLEND_SRC_COLOR;
++        blend->BlendOp = D3D12_BLEND_OP_ADD;
++        blend->SrcBlendAlpha = D3D12_BLEND_ZERO;
++        blend->DestBlendAlpha = D3D12_BLEND_ONE;
++        blend->BlendOpAlpha = D3D12_BLEND_OP_ADD;
++        blend->RenderTargetWriteMask =
++            D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
++        description.SampleMask = 0xFFFFFFFFu;
++        description.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++        description.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++        description.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++        description.NumRenderTargets = 1;
++        description.RTVFormats[0] = format;
++        description.SampleDesc.Count = 1;
++        if (FAILED(g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev, &description, &IID_ID3D12PipelineState,
++                                                              (void**)&pipeline)))
++        {
++            pipeline = NULL;
++        }
++    }
++    ld_dlss_release(vertexShader);
++    ld_dlss_release(pixelShader);
++    return pipeline;
++}
++
++static int ld_ao_make_pipelines(void)
++{
++    ld_ao_state* ao = &g_ld_ao;
++    D3D12_DESCRIPTOR_RANGE ranges[2];
++    memset(ranges, 0, sizeof(ranges));
++    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
++    ranges[0].NumDescriptors = LD_AO_UAV_IN_TABLE;
++    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
++    ranges[1].NumDescriptors = SRV_TABLE_SIZE - LD_AO_UAV_IN_TABLE;
++    ranges[1].OffsetInDescriptorsFromTableStart = LD_AO_UAV_IN_TABLE;
++    D3D12_ROOT_PARAMETER parameters[2];
++    memset(parameters, 0, sizeof(parameters));
++    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    parameters[0].Constants.Num32BitValues = sizeof(ld_ao_constants) / 4u;
++    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    parameters[1].DescriptorTable.NumDescriptorRanges = 2;
++    parameters[1].DescriptorTable.pDescriptorRanges = ranges;
++    D3D12_STATIC_SAMPLER_DESC sampler;
++    memset(&sampler, 0, sizeof(sampler));
++    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
++    sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++    sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++    sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++    sampler.MaxLOD = D3D12_FLOAT32_MAX;
++    D3D12_ROOT_SIGNATURE_DESC description;
++    memset(&description, 0, sizeof(description));
++    description.NumParameters = 2;
++    description.pParameters = parameters;
++    description.NumStaticSamplers = 1;
++    description.pStaticSamplers = &sampler;
++    ao->signature = ld_dlss_root_signature(&description);
++    if (!ao->signature)
++    {
++        return 0;
++    }
++    for (u32 pass = 0; pass < LD_AO_PASSES; pass++)
++    {
++        ao->passes[pass] = ld_ao_compute_pipeline(pass);
++        if (!ao->passes[pass])
++        {
++            return 0;
++        }
++    }
++    ao->apply[0] = ld_ao_apply_pipeline(DXGI_FORMAT_R8G8B8A8_UNORM);
++    ao->apply[1] = ld_ao_apply_pipeline(DXGI_FORMAT_R16G16B16A16_FLOAT);
++    return ao->apply[0] && ao->apply[1];
++}
++
++/* Counted with the game's own pipelines while it runs (ld_pso_jobs_wait). */
++static VOID CALLBACK ld_ao_build(PTP_CALLBACK_INSTANCE instance, PVOID context)
++{
++    (void)instance;
++    (void)context;
++    LARGE_INTEGER began;
++    LARGE_INTEGER ended;
++    LARGE_INTEGER frequency;
++    QueryPerformanceCounter(&began);
++    const int made = ld_ao_make_pipelines();
++    QueryPerformanceCounter(&ended);
++    QueryPerformanceFrequency(&frequency);
++    fprintf(stderr, "[ao] XeGTAO: %s after %.0f ms\n", made ? "shaders ready" : "off, its shaders could not be built",
++            1000.0 * (double)(ended.QuadPart - began.QuadPart) / (double)frequency.QuadPart);
++    InterlockedExchange(&g_ld_ao.stage, made ? LD_AO_READY : LD_AO_FAILED);
++    InterlockedDecrement(&g_ld_pso_jobs_pending);
++    InterlockedIncrement(&g_ld_pso_jobs_done);
++}
++
++/* The textures for a scene this large: made when there are none yet, in place
++ * of the ones not used for longest. NULL when the card has no room. */
++static ld_ao_images* ld_ao_images_for(u32 width, u32 height)
++{
++    static const DXGI_FORMAT formats[LD_AO_TEXTURES] = {
++        DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8_UINT,
++        DXGI_FORMAT_R8_UINT,   DXGI_FORMAT_R8_UNORM,  DXGI_FORMAT_R10G10B10A2_UNORM,
++    };
++    ld_ao_state* ao = &g_ld_ao;
++    for (u32 set = 0; set < 2; set++)
++    {
++        if (ao->images[set].width == width && ao->images[set].height == height)
++        {
++            return &ao->images[set];
++        }
++    }
++    const u32 set = ao->images[0].width && (!ao->images[1].width || ao->images[1].usedAt < ao->images[0].usedAt) ? 1u : 0u;
++    ld_ao_images* images = &ao->images[set];
++    const u32 slots = SRV_AO_BASE + set * LD_AO_SLOTS;
++    images->width = 0;
++    images->height = 0;
++    for (u32 index = 0; index < LD_AO_TEXTURES; index++)
++    {
++        if (images->textures[index])
++        {
++            retire_texture(images->textures[index]);
++        }
++        const u32 mips = index == LD_AO_DISTANCE ? LD_AO_MIPS : 1u;
++        images->textures[index] = ld_dlss_texture_mips(
++            width, height, mips, formats[index], D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++            index == LD_AO_FACTOR ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
++                                  : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++            L"ambient occlusion");
++        if (!images->textures[index])
++        {
++            return NULL;
++        }
++        srv_write(slots + index, images->textures[index]);
++        for (u32 mip = 0; mip < mips; mip++)
++        {
++            D3D12_UNORDERED_ACCESS_VIEW_DESC view;
++            memset(&view, 0, sizeof(view));
++            view.Format = formats[index];
++            view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
++            view.Texture2D.MipSlice = mip;
++            g.dev->lpVtbl->CreateUnorderedAccessView(g.dev, images->textures[index], NULL, &view,
++                                                     srv_cpu(slots + (mip ? LD_AO_MIP_SLOT + mip : LD_AO_UAV_SLOT + index)));
++        }
++    }
++    images->width = width;
++    images->height = height;
++    return images;
++}
++
++/* At shutdown: the GPU is idle. */
++static void ld_ao_stop(void)
++{
++    ld_ao_state* ao = &g_ld_ao;
++    ld_dlss_release(ao->signature);
++    for (u32 pass = 0; pass < LD_AO_PASSES; pass++)
++    {
++        ld_dlss_release(ao->passes[pass]);
++    }
++    ld_dlss_release(ao->apply[0]);
++    ld_dlss_release(ao->apply[1]);
++    for (u32 set = 0; set < 2; set++)
++    {
++        for (u32 index = 0; index < LD_AO_TEXTURES; index++)
++        {
++            ld_dlss_release(ao->images[set].textures[index]);
++        }
++    }
++    memset(ao, 0, sizeof(*ao));
++}
++
++/* ---------------------------------------------------------------------------
++ * While the scene is drawn
++ * -----------------------------------------------------------------------*/
++
++static void ld_ao_new_scene(u32 depthSlot)
++{
++    ld_ao_state* ao = &g_ld_ao;
++    ao->frame = g_ld_frames;
++    ao->depthSlot = depthSlot;
++    ao->surface = 0;
++    ao->cards = LD_AO_NO_CARDS;
++    ao->changes = 0;
++    ao->outcome = LD_AO_PENDING;
++    ao->votes = 0;
++}
++
++/* How far the occlusion reaches, in the game's units; 0 when it is off or not
++ * ready yet. */
++static float ld_ao_radius(void)
++{
++    static int forced = -1;
++    if (forced < 0)
++    {
++        forced = (int)ld_ao_option("LD_AO", 2.0f);    /* 0 and 1 in place of the setting */
++    }
++    const float radius = ld_c2f((u32)InterlockedCompareExchange(&g_ld_ao_radius, 0, 0));
++    if (!forced || (forced != 1 && radius <= 0.0f))
++    {
++        return 0.0f;
++    }
++    if (InterlockedCompareExchange(&g_ld_ao.stage, LD_AO_BUILDING, LD_AO_IDLE) == LD_AO_IDLE)
++    {
++        InterlockedIncrement(&g_ld_pso_jobs_pending);
++        if (!TrySubmitThreadpoolCallback(ld_ao_build, NULL, NULL))
++        {
++            ld_ao_build(NULL, NULL);     /* no pool: here after all */
++        }
++    }
++    if (InterlockedCompareExchange(&g_ld_ao.stage, 0, 0) != LD_AO_READY)
++    {
++        return 0.0f;
++    }
++    static float chosen = -1.0f;
++    if (chosen < 0.0f)
++    {
++        chosen = ld_ao_option("LD_AO_RADIUS", 0.0f);
++    }
++    return chosen > 0.0f ? chosen : (radius > 0.0f ? radius : 10.0f);
++}
++
++/* What the draw about to be made is to the occlusion. The cards are what the
++ * game cuts out with alpha to coverage (as in decode_render_state): grass,
++ * leaves and fences. An alpha test or blending says nothing: people and
++ * furniture have them too, and so has everything on a comic page. */
++static u32 ld_ao_draw_kind(void)
++{
++    if (!(rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u) || !(rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u) ||
++        ld_dlss_flat_program())
++    {
++        return LD_AO_OVERLAY;
++    }
++    return (rsx_dsp_reg(&g.rsx, M_ANTI_ALIASING_CONTROL) & 0x11u) == 0x11u ? LD_AO_CARD : LD_AO_SOLID;
++}
++
++/* Before a draw into surface `target`, with depth buffer `depthSlot`, that
++ * reads `sources`: what ld_ao_take_step has to do first. Draws without colour
++ * (the depth before it, the shadow volumes) do not count. */
++static u32 ld_ao_before_draw(u32 target, u32 depthSlot, const u32* sources, u32 sourceCount)
++{
++    ld_ao_state* ao = &g_ld_ao;
++    ao->kind = LD_AO_OVERLAY;
++    if (!rsx_dsp_reg(&g.rsx, M_COLOR_MASK))
++    {
++        return LD_AO_NOTHING;
++    }
++    const int pending = ao->surface && ao->outcome == LD_AO_PENDING;
++    for (u32 sourceIndex = 0; sourceIndex < sourceCount && pending; sourceIndex++)
++    {
++        if (sources[sourceIndex] == ao->surface - 1u)
++        {
++            return ld_ao_radius() > 0.0f ? LD_AO_APPLY : LD_AO_NOTHING;
++        }
++    }
++    surface_t* surface = &g.surfaces[target];
++    if (!ld_surface_is_scene(surface->w, surface->h))
++    {
++        return LD_AO_NOTHING;
++    }
++    const u32 kind = depthSlot ? ld_ao_draw_kind() : LD_AO_OVERLAY;
++    if (kind == LD_AO_OVERLAY)
++    {
++        return pending && ao->surface == target + 1u && ld_ao_radius() > 0.0f ? LD_AO_APPLY : LD_AO_NOTHING;
++    }
++    /* A new scene has no occlusion yet, whatever the buffer held before: the
++     * game clears only the depth in between. */
++    if (ld_ao_radius() <= 0.0f)
++    {
++        surface->occluded = 0;
++        return LD_AO_NOTHING;
++    }
++    ao->kind = kind;
++    if (ao->depthSlot != depthSlot || ao->frame != g_ld_frames)
++    {
++        ld_ao_new_scene(depthSlot);
++        surface->occluded = 0;
++    }
++    if (ao->outcome != LD_AO_PENDING)
++    {
++        if (ao->outcome == LD_AO_APPLIED && ao->surface == target + 1u && ao->lateDraws++ < 8u)
++        {
++            fprintf(stderr, "[ao] frame %u: something %s is drawn into 0x%X after the occlusion\n", g_ld_frames,
++                    kind == LD_AO_CARD ? "cut out" : "solid", surface->offset);
++        }
++        return LD_AO_NOTHING;
++    }
++    ao->surface = target + 1u;
++    if ((kind == LD_AO_CARD) == (ao->cards == LD_AO_IN_CARDS) || ao->changes >= LD_AO_MOST_CHANGES)
++    {
++        return LD_AO_NOTHING;
++    }
++    return kind == LD_AO_CARD ? LD_AO_CARDS_BEGIN : LD_AO_CARDS_END;
++}
++
++/* From the rows a vertex is multiplied by last, with the draw's viewport
++ * transform: the tangents of half the field of view across and down, and the
++ * two numbers that give the depth buffer's value at a distance as
++ * result[2] + result[3] / distance. Holds for objects that are turned, moved
++ * and scaled as well. 0 when the draw does not say. */
++static int ld_ao_projection(const float transform[8], float result[4])
++{
++    const rsx_vp_position_analysis* analysis = ld_vp_position_get();
++    if (!analysis || analysis->matrix < 0 || analysis->matrix + 4 > RSX_DSP_NUM_CONSTANTS)
++    {
++        return 0;
++    }
++    float rows[4][4];
++    memcpy(rows, g.rsx.constants[analysis->matrix], sizeof(rows));
++    const float* away = rows[3];
++    const float square = away[0] * away[0] + away[1] * away[1] + away[2] * away[2];
++    if (!(square > 1.0e-12f))
++    {
++        return 0;
++    }
++    float along[3];
++    float across[3];
++    for (u32 row = 0; row < 3; row++)
++    {
++        for (u32 column = 0; column < 4; column++)
++        {
++            rows[row][column] = rows[row][column] * transform[row] + away[column] * transform[4u + row];
++        }
++        along[row] = (rows[row][0] * away[0] + rows[row][1] * away[1] + rows[row][2] * away[2]) / square;
++        across[row] = 0.0f;
++        for (u32 column = 0; column < 3; column++)
++        {
++            const float part = rows[row][column] - along[row] * away[column];
++            across[row] += part * part;
++        }
++    }
++    if (!(across[0] > 0.0f) || !(across[1] > 0.0f))
++    {
++        return 0;
++    }
++    result[0] = sqrtf(square / across[0]);
++    result[1] = sqrtf(square / across[1]);
++    result[2] = along[2];
++    result[3] = rows[2][3] - along[2] * away[3];
++    return result[0] > 0.01f && result[0] < 20.0f && result[1] > 0.01f && result[1] < 20.0f && result[2] > 0.0f &&
++           result[3] < 0.0f;
++}
++
++/* After ld_ao_before_draw and the step it asked for, once the draw's state is
++ * known: `transform` is its viewport transform, without DLSS's jitter. */
++static void ld_ao_follow_draw(u32 target, const float transform[8], const u32* sources, u32 sourceCount)
++{
++    ld_ao_state* ao = &g_ld_ao;
++    surface_t* surface = &g.surfaces[target];
++    if (!ld_surface_is_scene(surface->w, surface->h))
++    {
++        return;
++    }
++    /* A scene that is copied on stays occluded. */
++    int copies = 0;
++    u32 occluded = 0;
++    for (u32 sourceIndex = 0; sourceIndex < sourceCount; sourceIndex++)
++    {
++        const surface_t* source = &g.surfaces[sources[sourceIndex]];
++        if (ld_surface_is_scene(source->w, source->h))
++        {
++            copies = 1;
++            occluded |= source->occluded;
++        }
++    }
++    if (copies)
++    {
++        surface->occluded = occluded | ((rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE) & 1u) ? surface->occluded : 0u);
++    }
++    float projection[4];
++    if (ao->kind == LD_AO_OVERLAY || ao->outcome != LD_AO_PENDING || !ld_ao_projection(transform, projection))
++    {
++        return;
++    }
++    /* The one more than half of the draws have, if there is one. */
++    int same = ao->votes != 0u;
++    for (u32 index = 0; index < 4; index++)
++    {
++        same = same && fabsf(projection[index] - ao->projection[index]) <= 0.001f * fabsf(projection[index]);
++    }
++    if (same)
++    {
++        ao->votes++;
++    }
++    else if (ao->votes)
++    {
++        ao->votes--;
++    }
++    else
++    {
++        memcpy(ao->projection, projection, sizeof(projection));
++        ao->votes = 1u;
++    }
++}
++
++/* A clear of the depth buffer at this guest address: another scene begins. */
++static void ld_ao_follow_clear(u32 location, u32 offset)
++{
++    const u32 depthSlot = g_ld_ao.depthSlot;
++    if (depthSlot && (g.zdepths[depthSlot - 1u].location & ~LD_ZETA_FULL) == location &&
++        g.zdepths[depthSlot - 1u].offset == offset)
++    {
++        ld_ao_new_scene(0);
++    }
++}
++
++/* What a replacement of the title's resolve is told: whether the scene it
++ * reads has this occlusion already (LD_SCENE_OCCLUDED), so that it adds none
++ * of its own. */
++static void ld_ao_scene_options(u32 pixelConstants, const u32* sources, u32 sourceCount)
++{
++    if (!g.psos[g_ld_current_pso.entry].scene_reader || !g.ps_cb_mapped || !ld_fp_constants_buffered())
++    {
++        return;
++    }
++    float occluded = 0.0f;
++    for (u32 sourceIndex = 0; sourceIndex < sourceCount; sourceIndex++)
++    {
++        occluded = g.surfaces[sources[sourceIndex]].occluded ? 1.0f : occluded;
++    }
++    u8* options = g.ps_cb_mapped + pixelConstants + (size_t)(g.fp_constants.count ? g.fp_constants.count : 1u) * 16u;
++    memcpy(options + 8, &occluded, sizeof(occluded));
++}
++
++/* ---------------------------------------------------------------------------
++ * The occlusion
++ * -----------------------------------------------------------------------*/
++static void ld_ao_dispatch(u32 pass, D3D12_GPU_DESCRIPTOR_HANDLE table, u32 groupsAcross, u32 groupsDown)
++{
++    g.list->lpVtbl->SetPipelineState(g.list, g_ld_ao.passes[pass]);
++    g.list->lpVtbl->SetComputeRootDescriptorTable(g.list, 1, table);
++    g.list->lpVtbl->Dispatch(g.list, groupsAcross, groupsDown, 1);
++}
++
++/* The scene's depth into one of the textures (LD_AO_FETCH), or added to
++ * LD_AO_DEPTH (LD_AO_ADD). Its snapshot is readable by compute shaders, and so
++ * are the textures, before and after. */
++static int ld_ao_copy_depth(const ld_ao_images* images, u32 pass, u32 into)
++{
++    const u32 base = SRV_AO_BASE + (u32)(images - g_ld_ao.images) * LD_AO_SLOTS;
++    u32 slots[SRV_TABLE_SIZE];
++    for (u32 slotIndex = 0; slotIndex < SRV_TABLE_SIZE; slotIndex++)
++    {
++        slots[slotIndex] = slotIndex < LD_AO_UAV_IN_TABLE ? SRV_WHITE : base + LD_AO_UAV_SLOT + into;
++    }
++    slots[0] = SRV_ZDEPTH_BASE + g_ld_ao.depthSlot - 1u;
++    slots[2] = base + LD_AO_BEFORE;
++    const D3D12_GPU_DESCRIPTOR_HANDLE table = srv_table(slots);
++    if (!table.ptr)
++    {
++        return 0;
++    }
++    D3D12_RESOURCE_BARRIER barrier;
++    ld_dlss_barrier(&barrier, images->textures[into], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, &barrier);
++    ld_ao_dispatch(pass, table, (images->width + 7u) / 8u, (images->height + 7u) / 8u);
++    ld_dlss_barrier(&barrier, images->textures[into], D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, &barrier);
++    return 1;
++}
++
++/* What ld_ao_before_draw asked for. Needs LD_AO_TABLES free descriptor tables;
++ * changes all of the list's state. The scene is left in RENDER_TARGET. */
++static void ld_ao_take_step(u32 step)
++{
++    ld_ao_state* ao = &g_ld_ao;
++    const u32 surfaceIndex = ao->surface - 1u;
++    surface_t* scene = &g.surfaces[surfaceIndex];
++    zdepth_t* depth = &g.zdepths[ao->depthSlot - 1u];
++    const u32 sceneWidth = ld_surface_x(scene, scene->w);
++    const u32 height = ld_surface_scaled(scene, scene->h);
++    const u32 squeeze = scene->halved ? 1u : 2u;
++    const u32 width = sceneWidth / squeeze;
++    const int lost = step == LD_AO_APPLY && !ao->votes;
++    if (!depth->had_write && !depth->snapshot_valid)
++    {
++        depth->had_write = 1;            /* a card comes first: the cleared depth buffer is what there is */
++    }
++    if (lost || !zdepth_snapshot(ao->depthSlot) || depth->scale_x != scene->scale_x || depth->scale != scene->scale ||
++        ld_scale_pixels(depth->snapshot_w, depth->scale_x) < sceneWidth ||
++        ld_scale_pixels(depth->snapshot_h, depth->scale) < height)
++    {
++        static u32 logged = 0;
++        if (logged++ < 8u)
++        {
++            fprintf(stderr, "[ao] frame %u: scene 0x%X %ux%u with depth 0x%X (%ux%u known) left as it is: %s "
++                            "(drawn at %.2f x %.2f, depth at %.2f x %.2f)\n",
++                    g_ld_frames, scene->offset, scene->w, scene->h, depth->offset, depth->snapshot_w, depth->snapshot_h,
++                    lost ? "its projection is not known" : "its depth does not fit", (double)scene->scale_x,
++                    (double)scene->scale, (double)depth->scale_x, (double)depth->scale);
++        }
++        ao->outcome = LD_AO_LEFT_OUT;
++        return;
++    }
++    ld_ao_images* images = ld_ao_images_for(width, height);
++    if (!images)
++    {
++        fprintf(stderr, "[ao] XeGTAO: off, no room on the graphics card for its textures at %ux%u\n", width, height);
++        InterlockedExchange(&ao->stage, LD_AO_FAILED);
++        ao->outcome = LD_AO_LEFT_OUT;
++        return;
++    }
++    images->usedAt = ++ao->steps;
++
++    const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    const D3D12_RESOURCE_STATES write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++    const D3D12_RESOURCE_STATES drawn = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    ID3D12Resource** textures = images->textures;
++    D3D12_RESOURCE_BARRIER barriers[4];
++    const int temporal = ld_surface_dlss_sized(scene);       /* DLSS will smooth its noise out */
++    static int denoisePasses = -1;
++    if (denoisePasses < 0)
++    {
++        denoisePasses = (int)ld_ao_option("LD_AO_DENOISE", 0.0f);
++    }
++    const u32 denoises = denoisePasses > 0 ? (u32)denoisePasses : (temporal ? 1u : 2u);
++    ld_ao_constants constants;
++    memset(&constants, 0, sizeof(constants));
++    constants.size[0] = (s32)width;
++    constants.size[1] = (s32)height;
++    constants.pixelSize[0] = 1.0f / (float)width;
++    constants.pixelSize[1] = 1.0f / (float)height;
++    constants.depthUnpack[0] = -ao->projection[3];
++    constants.depthUnpack[1] = ao->projection[2];
++    constants.tanHalfFov[0] = ao->projection[0];
++    constants.tanHalfFov[1] = ao->projection[1];
++    constants.ndcToViewMul[0] = 2.0f * ao->projection[0];
++    constants.ndcToViewMul[1] = -2.0f * ao->projection[1];
++    constants.ndcToViewAdd[0] = -ao->projection[0];
++    constants.ndcToViewAdd[1] = ao->projection[1];
++    constants.ndcToViewMulPixel[0] = constants.ndcToViewMul[0] * constants.pixelSize[0];
++    constants.ndcToViewMulPixel[1] = constants.ndcToViewMul[1] * constants.pixelSize[1];
++    constants.radius = ld_ao_radius();
++    constants.falloffRange = 0.615f;             /* from here on XeGTAO's defaults */
++    constants.radiusMultiplier = 1.457f;
++    constants.finalPower = ld_ao_option("LD_AO_POWER", 2.2f);
++    constants.denoiseBlurBeta = 1.2f;
++    constants.sampleDistributionPower = 2.0f;
++    constants.depthMipSamplingOffset = 3.3f;
++    constants.noiseIndex = temporal ? (s32)(g_ld_dlss.jitterPhase % 64u) : 0;
++    constants.fadeFrom = ld_c2f((u32)InterlockedCompareExchange(&g_ld_ao_fade_from, 0, 0));
++    constants.fadeTo = ld_c2f((u32)InterlockedCompareExchange(&g_ld_ao_fade_to, 0, 0));
++    if (!(constants.fadeTo > constants.fadeFrom))
++    {
++        constants.fadeFrom = 1.0e9f;
++        constants.fadeTo = 2.0e9f;
++    }
++    constants.squeeze = squeeze;
++
++    ID3D12DescriptorHeap* heaps[] = {g.srv_heap, g.smp_heap};
++    g.list->lpVtbl->SetDescriptorHeaps(g.list, 2, heaps);
++    g.list->lpVtbl->SetComputeRootSignature(g.list, ao->signature);
++    g.list->lpVtbl->SetComputeRoot32BitConstants(g.list, 0, sizeof(constants) / 4u, &constants, 0);
++    ld_dlss_barrier(&barriers[0], depth->snapshot, drawn, read);
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, barriers);
++    int copied = 1;
++    if (step == LD_AO_CARDS_END)
++    {
++        copied = ld_ao_copy_depth(images, LD_AO_FETCH, LD_AO_BEFORE);
++    }
++    else if (ao->cards != LD_AO_IN_CARDS)
++    {
++        copied = ld_ao_copy_depth(images, ao->cards == LD_AO_NO_CARDS ? LD_AO_FETCH : LD_AO_ADD, LD_AO_DEPTH);
++    }
++    if (step != LD_AO_APPLY || !copied)
++    {
++        ld_dlss_barrier(&barriers[0], depth->snapshot, read, drawn);
++        g.list->lpVtbl->ResourceBarrier(g.list, 1, barriers);
++        ao->cards = step == LD_AO_CARDS_BEGIN ? LD_AO_IN_CARDS : LD_AO_AFTER_CARDS;
++        ao->changes++;
++        ao->outcome = copied ? LD_AO_PENDING : LD_AO_LEFT_OUT;
++        return;
++    }
++
++    /* Two tables, so that the occlusion can go back and forth between its two
++     * textures: each reads the one the other writes. */
++    const u32 base = SRV_AO_BASE + (u32)(images - ao->images) * LD_AO_SLOTS;
++    u32 slots[SRV_TABLE_SIZE];
++    for (u32 slotIndex = 0; slotIndex < SRV_TABLE_SIZE; slotIndex++)
++    {
++        slots[slotIndex] = slotIndex < LD_AO_UAV_IN_TABLE ? SRV_WHITE : base + LD_AO_UAV_SLOT + LD_AO_FACTOR;
++    }
++    slots[0] = SRV_ZDEPTH_BASE + ao->depthSlot - 1u;
++    slots[1] = SRV_SURFACE_BASE + surfaceIndex;
++    slots[2] = base + LD_AO_DEPTH;
++    slots[3] = base + LD_AO_DISTANCE;
++    slots[5] = base + LD_AO_EDGES;
++    slots[6] = base + LD_AO_FACTOR;
++    slots[LD_AO_UAV_IN_TABLE] = base + LD_AO_UAV_SLOT + LD_AO_DISTANCE;
++    for (u32 mip = 1; mip < LD_AO_MIPS; mip++)
++    {
++        slots[LD_AO_UAV_IN_TABLE + mip] = base + LD_AO_MIP_SLOT + mip;
++    }
++    slots[LD_AO_UAV_IN_TABLE + 6u] = base + LD_AO_UAV_SLOT + LD_AO_EDGES;
++    D3D12_GPU_DESCRIPTOR_HANDLE tables[2];       /* by which one is written */
++    for (u32 written = 0; written < 2; written++)
++    {
++        slots[4] = base + LD_AO_TERM0 + (written ^ 1u);
++        slots[LD_AO_UAV_IN_TABLE + 5u] = base + LD_AO_UAV_SLOT + LD_AO_TERM0 + written;
++        tables[written] = srv_table(slots);
++    }
++    if (!tables[0].ptr || !tables[1].ptr)
++    {
++        ld_dlss_barrier(&barriers[0], depth->snapshot, read, drawn);
++        g.list->lpVtbl->ResourceBarrier(g.list, 1, barriers);
++        ao->outcome = LD_AO_LEFT_OUT;
++        return;
++    }
++    const u32 groupsAcross = (width + 7u) / 8u;
++    const u32 groupsDown = (height + 7u) / 8u;
++    ld_dlss_barrier(&barriers[0], textures[LD_AO_DISTANCE], read, write);
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, barriers);
++    ld_ao_dispatch(LD_AO_PREFILTER, tables[0], (width + 15u) / 16u, (height + 15u) / 16u);
++
++    u32 written = 0;
++    ld_dlss_barrier(&barriers[0], textures[LD_AO_DISTANCE], write, read);
++    ld_dlss_barrier(&barriers[1], textures[LD_AO_EDGES], read, write);
++    ld_dlss_barrier(&barriers[2], textures[LD_AO_TERM0 + written], read, write);
++    g.list->lpVtbl->ResourceBarrier(g.list, 3, barriers);
++    ld_ao_dispatch(LD_AO_MAIN, tables[written], groupsAcross, groupsDown);
++
++    ld_dlss_barrier(&barriers[0], textures[LD_AO_EDGES], write, read);
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, barriers);
++    for (u32 turn = 1; turn <= denoises; turn++)
++    {
++        ld_dlss_barrier(&barriers[0], textures[LD_AO_TERM0 + written], write, read);
++        written ^= 1u;
++        ld_dlss_barrier(&barriers[1], textures[LD_AO_TERM0 + written], read, write);
++        g.list->lpVtbl->ResourceBarrier(g.list, 2, barriers);
++        ld_ao_dispatch(turn == denoises ? LD_AO_DENOISE_LAST : LD_AO_DENOISE, tables[written], (width + 15u) / 16u,
++                       groupsDown);
++    }
++
++    ld_dlss_barrier(&barriers[0], textures[LD_AO_TERM0 + written], write, read);
++    ld_dlss_barrier(&barriers[1], scene->tex, D3D12_RESOURCE_STATE_RENDER_TARGET, read);
++    ld_dlss_barrier(&barriers[2], textures[LD_AO_FACTOR], drawn, write);
++    g.list->lpVtbl->ResourceBarrier(g.list, 3, barriers);
++    ld_ao_dispatch(LD_AO_SHADE, tables[written ^ 1u], groupsAcross, groupsDown);
++
++    ld_dlss_barrier(&barriers[0], textures[LD_AO_FACTOR], write, drawn);
++    ld_dlss_barrier(&barriers[1], scene->tex, read, D3D12_RESOURCE_STATE_RENDER_TARGET);
++    ld_dlss_barrier(&barriers[2], depth->snapshot, read, drawn);
++    g.list->lpVtbl->ResourceBarrier(g.list, 3, barriers);
++    const D3D12_CPU_DESCRIPTOR_HANDLE renderTarget = rtv_handle(LD_SWAP_BUFFERS + surfaceIndex);
++    const D3D12_VIEWPORT viewport = {0.0f, 0.0f, (float)sceneWidth, (float)height, 0.0f, 1.0f};
++    const D3D12_RECT scissor = {0, 0, (LONG)sceneWidth, (LONG)height};
++    g.list->lpVtbl->OMSetRenderTargets(g.list, 1, &renderTarget, FALSE, NULL);
++    g.list->lpVtbl->RSSetViewports(g.list, 1, &viewport);
++    g.list->lpVtbl->RSSetScissorRects(g.list, 1, &scissor);
++    g.list->lpVtbl->SetGraphicsRootSignature(g.list, ao->signature);
++    g.list->lpVtbl->SetPipelineState(g.list, ao->apply[scene->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT]);
++    g.list->lpVtbl->SetGraphicsRoot32BitConstants(g.list, 0, sizeof(constants) / 4u, &constants, 0);
++    g.list->lpVtbl->SetGraphicsRootDescriptorTable(g.list, 1, tables[0]);
++    static const float viewBrightness[4] = {0.4f, 0.4f, 0.4f, 1.0f};
++    g.list->lpVtbl->OMSetBlendFactor(g.list, viewBrightness);
++    g.list->lpVtbl->IASetPrimitiveTopology(g.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    g.list->lpVtbl->DrawInstanced(g.list, 3, 1, 0, 0);
++    ld_surface_note_write(surfaceIndex, LD_SURFACE_WRITE_DRAW);
++    scene->occluded = 1;
++    ao->outcome = LD_AO_APPLIED;
++    static u32 loggedWidth[4];
++    static u32 loggedSizes = 0;
++    int known = loggedSizes >= 4u;
++    for (u32 index = 0; index < loggedSizes && !known; index++)
++    {
++        known = loggedWidth[index] == sceneWidth;
++    }
++    if (!known)
++    {
++        loggedWidth[loggedSizes++] = sceneWidth;
++        fprintf(stderr, "[ao] XeGTAO at %ux%u: radius %.1f, field of view %.2f x %.2f degrees, near plane %.3f%s\n", width,
++                height, (double)constants.radius, 2.0 * atan((double)ao->projection[0]) * 57.29577951,
++                2.0 * atan((double)ao->projection[1]) * 57.29577951, (double)-ao->projection[3],
++                temporal ? ", smoothed by DLSS" : "");
++    }
++}
+diff --git a/libs/video/rsx_live_draw_dlss.h b/libs/video/rsx_live_draw_dlss.h
+--- a/libs/video/rsx_live_draw_dlss.h
++++ b/libs/video/rsx_live_draw_dlss.h
+@@ -482,8 +482,9 @@ static void ld_dlss_describe_program(psocache_t* entry, const u8* programCode, u
+ /* ---------------------------------------------------------------------------
+  * Start-up
+  * -----------------------------------------------------------------------*/
+-static ID3D12Resource* ld_dlss_texture(u32 width, u32 height, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags,
+-                                       D3D12_RESOURCE_STATES state, const wchar_t* name)
++static ID3D12Resource* ld_dlss_texture_mips(u32 width, u32 height, u32 mips, DXGI_FORMAT format,
++                                            D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
++                                            const wchar_t* name)
+ {
+     D3D12_HEAP_PROPERTIES heap;
+     memset(&heap, 0, sizeof(heap));
+@@ -494,7 +495,7 @@ static ID3D12Resource* ld_dlss_texture(u32 width, u32 height, DXGI_FORMAT format
+     description.Width = width;
+     description.Height = height;
+     description.DepthOrArraySize = 1;
+-    description.MipLevels = 1;
++    description.MipLevels = (UINT16)mips;
+     description.Format = format;
+     description.SampleDesc.Count = 1;
+     description.Flags = flags;
+@@ -517,6 +518,12 @@ static ID3D12Resource* ld_dlss_texture(u32 width, u32 height, DXGI_FORMAT format
+     return texture;
+ }
+ 
++static ID3D12Resource* ld_dlss_texture(u32 width, u32 height, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags,
++                                       D3D12_RESOURCE_STATES state, const wchar_t* name)
++{
++    return ld_dlss_texture_mips(width, height, 1, format, flags, state, name);
++}
++
+ static void ld_dlss_uav_write(u32 slot, ID3D12Resource* texture)
+ {
+     g.dev->lpVtbl->CreateUnorderedAccessView(g.dev, texture, NULL, NULL, srv_cpu(slot));
+@@ -1275,6 +1282,7 @@ static void ld_dlss_take_twin(u32 target, u32 twinIndex)
+     g.list->lpVtbl->ResourceBarrier(g.list, 1, &barrier);
+     surface->hdr_stage = twin->hdr_stage;
+     surface->hdr_frame = twin->hdr_frame;
++    surface->occluded = twin->occluded;
+     ld_surface_note_write(target, LD_SURFACE_WRITE_COPY);
+ }
+ 
+diff --git a/libs/video/rsx_xegtao_data.h b/libs/video/rsx_xegtao_data.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_xegtao_data.h
+@@ -0,0 +1,852 @@
++/*
++ * rsx_xegtao_data.h -- Intel's XeGTAO ambient occlusion shader, for
++ * rsx_live_draw_ao.h: Source/Rendering/Shaders/XeGTAO.hlsli with XeGTAO.h
++ * written in place, from https://github.com/GameTechDev/XeGTAO at commit
++ * a5b1686c7ea37788eeb3576b5be47f7c03db532c. Generated by
++ * folklore/tools/make_xegtao_data.py, which lists the few lines that are
++ * changed for D3DCompile; do not edit. XeGTAO's licence:
++ *
++ * MIT License
++ *
++ * Copyright (C) 2016-2021, Intel Corporation
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++#ifndef RSX_XEGTAO_DATA_H
++#define RSX_XEGTAO_DATA_H
++
++static const char k_xegtao_hlsl[] =
++    "///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////\n"
++    "// Copyright (C) 2016-2021, Intel Corporation\n"
++    "//\n"
++    "// SPDX-License-Identifier: MIT\n"
++    "///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////\n"
++    "//\n"
++    "// XeGTAO is based on GTAO/GTSO \"Jimenez et al. / Practical Real-Time Strategies for Accurate Indirect Occlusion\",\n"
++    "// https://www.activision.com/cdn/research/Practical_Real_Time_Strategies_for_Accurate_Indirect_Occlusion_NEW%20VERSION_COLOR.pdf\n"
++    "//\n"
++    "// Implementation:  Filip Strugar (filip.strugar@intel.com), Steve Mccalla <stephen.mccalla@intel.com>         (\\_/)\n"
++    "// Version:         (see XeGTAO.h)                                                                            (='.'=)\n"
++    "// Details:         https://github.com/GameTechDev/XeGTAO                                                     (\")_(\")\n"
++    "//\n"
++    "// Version history: see XeGTAO.h\n"
++    "///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////\n"
++    "#ifdef XE_GTAO_SHOW_DEBUG_VIZ\n"
++    "#include \"vaShared.hlsl\"\n"
++    "#endif\n"
++    "#if defined( XE_GTAO_SHOW_NORMALS ) || defined( XE_GTAO_SHOW_EDGES ) || defined( XE_GTAO_SHOW_BENT_NORMALS )\n"
++    "RWTexture2D<float4>         g_outputDbgImage    : register( u2 );\n"
++    "#endif\n"
++    "///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////\n"
++    "// Copyright (C) 2016-2021, Intel Corporation\n"
++    "//\n"
++    "// SPDX-License-Identifier: MIT\n"
++    "///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////\n"
++    "//\n"
++    "// XeGTAO is based on GTAO/GTSO \"Jimenez et al. / Practical Real-Time Strategies for Accurate Indirect Occlusion\",\n"
++    "// https://www.activision.com/cdn/research/Practical_Real_Time_Strategies_for_Accurate_Indirect_Occlusion_NEW%20VERSION_COLOR.pdf\n"
++    "//\n"
++    "// Implementation:  Filip Strugar (filip.strugar@intel.com), Steve Mccalla <stephen.mccalla@intel.com>         (\\_/)\n"
++    "// Version:         1.02                                                                                      (='.'=)\n"
++    "// Details:         https://github.com/GameTechDev/XeGTAO                                                     (\")_(\")\n"
++    "//\n"
++    "// Version history:\n"
++    "// 1.00 (2021-08-09): Initial release\n"
++    "// 1.01 (2021-09-02): Fix for depth going to inf for 'far' depth buffer values that are out of fp16 range\n"
++    "// 1.02 (2021-09-03): More fast_acos use and made final horizon cos clamping optional (off by default): 3-4% perf boost\n"
++    "// 1.10 (2021-09-03): Added a couple of heuristics to combat over-darkening errors in certain scenarios\n"
++    "// 1.20 (2021-09-06): Optional normal from depth generation is now a standalone pass: no longer integrated into\n"
++    "//                    main XeGTAO pass to reduce complexity and allow reuse; also quality of generated normals improved\n"
++    "// 1.21 (2021-09-28): Replaced 'groupshared'-based denoiser with a slightly slower multi-pass one where a 2-pass new\n"
++    "//                    equals 1-pass old. However, 1-pass new is faster than the 1-pass old and enough when TAA enabled.\n"
++    "// 1.22 (2021-09-28): Added 'XeGTAO_' prefix to all local functions to avoid name clashes with various user codebases.\n"
++    "// 1.30 (2021-10-10): Added support for directional component (bent normals).\n"
++    "///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////\n"
++    "#ifndef __XE_GTAO_TYPES_H__\n"
++    "#define __XE_GTAO_TYPES_H__\n"
++    "    // cpp<->hlsl mapping\n"
++    "    #define Matrix4x4       float4x4\n"
++    "    #define Vector3         float3\n"
++    "    #define Vector2         float2\n"
++    "    #define Vector2i        int2\n"
++    "    // Global consts that need to be visible from both shader and cpp side\n"
++    "    #define XE_GTAO_DEPTH_MIP_LEVELS                    5                   // this one is hard-coded to 5 for now\n"
++    "    #define XE_GTAO_NUMTHREADS_X                        8                   // these can be changed\n"
++    "    #define XE_GTAO_NUMTHREADS_Y                        8                   // these can be changed\n"
++    "    struct GTAOConstants\n"
++    "    {\n"
++    "        Vector2i                ViewportSize;\n"
++    "        Vector2                 ViewportPixelSize;                  // .zw == 1.0 / ViewportSize.xy\n"
++    "        Vector2                 DepthUnpackConsts;\n"
++    "        Vector2                 CameraTanHalfFOV;\n"
++    "        Vector2                 NDCToViewMul;\n"
++    "        Vector2                 NDCToViewAdd;\n"
++    "        Vector2                 NDCToViewMul_x_PixelSize;\n"
++    "        float                   EffectRadius;                       // world (viewspace) maximum size of the shadow\n"
++    "        float                   EffectFalloffRange;\n"
++    "        float                   RadiusMultiplier;\n"
++    "        float                   Padding0;\n"
++    "        float                   FinalValuePower;\n"
++    "        float                   DenoiseBlurBeta;\n"
++    "        float                   SampleDistributionPower;\n"
++    "        float                   ThinOccluderCompensation;\n"
++    "        float                   DepthMIPSamplingOffset;\n"
++    "        int                     NoiseIndex;                         // frameIndex % 64 if using TAA or 0 otherwise\n"
++    "    };\n"
++    "    // This is used only for the development (ray traced ground truth).\n"
++    "    struct ReferenceRTAOConstants\n"
++    "    {\n"
++    "        float                   TotalRaysLength     ;       // similar to Radius from GTAO\n"
++    "        float                   Albedo              ;       // the assumption on the average material albedo\n"
++    "        int                     MaxBounces          ;       // how many rays to recurse before stopping\n"
++    "        int                     AccumulatedFrames   ;       // how many frames have we accumulated so far (after resetting/clearing). If 0 - this is the first.\n"
++    "        int                     AccumulateFrameMax  ;       // how many frames are we aiming to accumulate; stop when we hit!\n"
++    "        int                     Padding0;\n"
++    "        int                     Padding1;\n"
++    "        int                     Padding2;\n"
++    "    };\n"
++    "    #ifndef XE_GTAO_USE_DEFAULT_CONSTANTS\n"
++    "    #define XE_GTAO_USE_DEFAULT_CONSTANTS 1\n"
++    "    #endif\n"
++    "    // some constants reduce performance if provided as dynamic values; if these constants are not required to be dynamic and they match default values,\n"
++    "    // set XE_GTAO_USE_DEFAULT_CONSTANTS and the code will compile into a more efficient shader\n"
++    "    #define XE_GTAO_DEFAULT_RADIUS_MULTIPLIER               (1.457f  )  // allows us to use different value as compared to ground truth radius to counter inherent screen space biases\n"
++    "    #define XE_GTAO_DEFAULT_FALLOFF_RANGE                   (0.615f  )  // distant samples contribute less\n"
++    "    #define XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER       (2.0f    )  // small crevices more important than big surfaces\n"
++    "    #define XE_GTAO_DEFAULT_THIN_OCCLUDER_COMPENSATION      (0.0f    )  // the new 'thickness heuristic' approach\n"
++    "    #define XE_GTAO_DEFAULT_FINAL_VALUE_POWER               (2.2f    )  // modifies the final ambient occlusion value using power function - this allows some of the above heuristics to do different things\n"
++    "    #define XE_GTAO_DEFAULT_DEPTH_MIP_SAMPLING_OFFSET       (3.30f   )  // main trade-off between performance (memory bandwidth) and quality (temporal stability is the first affected, thin objects next)\n"
++    "    #define XE_GTAO_OCCLUSION_TERM_SCALE                    (1.5f)      // for packing in UNORM (because raw, pre-denoised occlusion term can overshoot 1 but will later average out to 1)\n"
++    "    // From https://www.shadertoy.com/view/3tB3z3 - except we're using R2 here\n"
++    "    #define XE_HILBERT_LEVEL    6U\n"
++    "    #define XE_HILBERT_WIDTH    ( (1U << XE_HILBERT_LEVEL) )\n"
++    "    #define XE_HILBERT_AREA     ( XE_HILBERT_WIDTH * XE_HILBERT_WIDTH )\n"
++    "    inline uint HilbertIndex( uint posX, uint posY )\n"
++    "    {\n"
++    "        uint index = 0U;\n"
++    "        for( uint curLevel = XE_HILBERT_WIDTH/2U; curLevel > 0U; curLevel /= 2U )\n"
++    "        {\n"
++    "            uint regionX = ( posX & curLevel ) > 0U;\n"
++    "            uint regionY = ( posY & curLevel ) > 0U;\n"
++    "            index += curLevel * curLevel * ( (3U * regionX) ^ regionY);\n"
++    "            if( regionY == 0U )\n"
++    "            {\n"
++    "                if( regionX == 1U )\n"
++    "                {\n"
++    "                    posX = uint( (XE_HILBERT_WIDTH - 1U) ) - posX;\n"
++    "                    posY = uint( (XE_HILBERT_WIDTH - 1U) ) - posY;\n"
++    "                }\n"
++    "                uint temp = posX;\n"
++    "                posX = posY;\n"
++    "                posY = temp;\n"
++    "            }\n"
++    "        }\n"
++    "        return index;\n"
++    "    }\n"
++    "#endif // __XE_GTAO_TYPES_H__\n"
++    "#define XE_GTAO_PI               	(3.1415926535897932384626433832795)\n"
++    "#define XE_GTAO_PI_HALF             (1.5707963267948966192313216916398)\n"
++    "#ifndef XE_GTAO_USE_HALF_FLOAT_PRECISION\n"
++    "#define XE_GTAO_USE_HALF_FLOAT_PRECISION 1\n"
++    "#endif\n"
++    "#if defined(XE_GTAO_FP32_DEPTHS) && XE_GTAO_USE_HALF_FLOAT_PRECISION\n"
++    "#error Using XE_GTAO_USE_HALF_FLOAT_PRECISION with 32bit depths is not supported yet unfortunately (it is possible to apply fp16 on parts not related to depth but this has not been done yet)\n"
++    "#endif\n"
++    "#if (XE_GTAO_USE_HALF_FLOAT_PRECISION != 0)\n"
++    "#if 1 // old fp16 approach (<SM6.2)\n"
++    "    typedef min16float      lpfloat;\n"
++    "    typedef min16float2     lpfloat2;\n"
++    "    typedef min16float3     lpfloat3;\n"
++    "    typedef min16float4     lpfloat4;\n"
++    "    typedef min16float3x3   lpfloat3x3;\n"
++    "#else // new fp16 approach (requires SM6.2 and -enable-16bit-types) - WARNING: perf degradation noticed on some HW, while the old (min16float) path is mostly at least a minor perf gain so this is more useful for quality testing\n"
++    "    typedef float16_t       lpfloat;\n"
++    "    typedef float16_t2      lpfloat2;\n"
++    "    typedef float16_t3      lpfloat3;\n"
++    "    typedef float16_t4      lpfloat4;\n"
++    "    typedef float16_t3x3    lpfloat3x3;\n"
++    "#endif\n"
++    "#else\n"
++    "    typedef float           lpfloat;\n"
++    "    typedef float2          lpfloat2;\n"
++    "    typedef float3          lpfloat3;\n"
++    "    typedef float4          lpfloat4;\n"
++    "    typedef float3x3        lpfloat3x3;\n"
++    "#endif\n"
++    "//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////\n"
++    "// R11G11B10_UNORM <-> float3\n"
++    "float3 XeGTAO_R11G11B10_UNORM_to_FLOAT3( uint packedInput )\n"
++    "{\n"
++    "    float3 unpackedOutput;\n"
++    "    unpackedOutput.x = (float)( ( packedInput       ) & 0x000007ff ) / 2047.0f;\n"
++    "    unpackedOutput.y = (float)( ( packedInput >> 11 ) & 0x000007ff ) / 2047.0f;\n"
++    "    unpackedOutput.z = (float)( ( packedInput >> 22 ) & 0x000003ff ) / 1023.0f;\n"
++    "    return unpackedOutput;\n"
++    "}\n"
++    "// 'unpackedInput' is float3 and not float3 on purpose as half float lacks precision for below!\n"
++    "uint XeGTAO_FLOAT3_to_R11G11B10_UNORM( float3 unpackedInput )\n"
++    "{\n"
++    "    uint packedOutput;\n"
++    "    packedOutput =( ( uint( VA_SATURATE( unpackedInput.x ) * 2047 + 0.5f ) ) |\n"
++    "        ( uint( VA_SATURATE( unpackedInput.y ) * 2047 + 0.5f ) << 11 ) |\n"
++    "        ( uint( VA_SATURATE( unpackedInput.z ) * 1023 + 0.5f ) << 22 ) );\n"
++    "    return packedOutput;\n"
++    "}\n"
++    "//\n"
++    "lpfloat4 XeGTAO_R8G8B8A8_UNORM_to_FLOAT4( uint packedInput )\n"
++    "{\n"
++    "    lpfloat4 unpackedOutput;\n"
++    "    unpackedOutput.x = (lpfloat)( packedInput & 0x000000ff ) / (lpfloat)255;\n"
++    "    unpackedOutput.y = (lpfloat)( ( ( packedInput >> 8 ) & 0x000000ff ) ) / (lpfloat)255;\n"
++    "    unpackedOutput.z = (lpfloat)( ( ( packedInput >> 16 ) & 0x000000ff ) ) / (lpfloat)255;\n"
++    "    unpackedOutput.w = (lpfloat)( packedInput >> 24 ) / (lpfloat)255;\n"
++    "    return unpackedOutput;\n"
++    "}\n"
++    "//\n"
++    "uint XeGTAO_FLOAT4_to_R8G8B8A8_UNORM( lpfloat4 unpackedInput )\n"
++    "{\n"
++    "    return (( uint( saturate( unpackedInput.x ) * (lpfloat)255 + (lpfloat)0.5 ) ) |\n"
++    "            ( uint( saturate( unpackedInput.y ) * (lpfloat)255 + (lpfloat)0.5 ) << 8 ) |\n"
++    "            ( uint( saturate( unpackedInput.z ) * (lpfloat)255 + (lpfloat)0.5 ) << 16 ) |\n"
++    "            ( uint( saturate( unpackedInput.w ) * (lpfloat)255 + (lpfloat)0.5 ) << 24 ) );\n"
++    "}\n"
++    "///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////\n"
++    "// Inputs are screen XY and viewspace depth, output is viewspace position\n"
++    "float3 XeGTAO_ComputeViewspacePosition( const float2 screenPos, const float viewspaceDepth, const GTAOConstants consts )\n"
++    "{\n"
++    "    float3 ret;\n"
++    "    ret.xy = (consts.NDCToViewMul * screenPos.xy + consts.NDCToViewAdd) * viewspaceDepth;\n"
++    "    ret.z = viewspaceDepth;\n"
++    "    return ret;\n"
++    "}\n"
++    "float XeGTAO_ScreenSpaceToViewSpaceDepth( const float screenDepth, const GTAOConstants consts )\n"
++    "{\n"
++    "    float depthLinearizeMul = consts.DepthUnpackConsts.x;\n"
++    "    float depthLinearizeAdd = consts.DepthUnpackConsts.y;\n"
++    "    // Optimised version of \"-cameraClipNear / (cameraClipFar - projDepth * (cameraClipFar - cameraClipNear)) * cameraClipFar\"\n"
++    "    return depthLinearizeMul / (depthLinearizeAdd - screenDepth);\n"
++    "}\n"
++    "lpfloat4 XeGTAO_CalculateEdges( const lpfloat centerZ, const lpfloat leftZ, const lpfloat rightZ, const lpfloat topZ, const lpfloat bottomZ )\n"
++    "{\n"
++    "    lpfloat4 edgesLRTB = lpfloat4( leftZ, rightZ, topZ, bottomZ ) - (lpfloat)centerZ;\n"
++    "    lpfloat slopeLR = (edgesLRTB.y - edgesLRTB.x) * 0.5;\n"
++    "    lpfloat slopeTB = (edgesLRTB.w - edgesLRTB.z) * 0.5;\n"
++    "    lpfloat4 edgesLRTBSlopeAdjusted = edgesLRTB + lpfloat4( slopeLR, -slopeLR, slopeTB, -slopeTB );\n"
++    "    edgesLRTB = min( abs( edgesLRTB ), abs( edgesLRTBSlopeAdjusted ) );\n"
++    "    return lpfloat4(saturate( ( 1.25 - edgesLRTB / (centerZ * 0.011) ) ));\n"
++    "}\n"
++    "// packing/unpacking for edges; 2 bits per edge mean 4 gradient values (0, 0.33, 0.66, 1) for smoother transitions!\n"
++    "lpfloat XeGTAO_PackEdges( lpfloat4 edgesLRTB )\n"
++    "{\n"
++    "    // integer version:\n"
++    "    // edgesLRTB = saturate(edgesLRTB) * 2.9.xxxx + 0.5.xxxx;\n"
++    "    // return (((uint)edgesLRTB.x) << 6) + (((uint)edgesLRTB.y) << 4) + (((uint)edgesLRTB.z) << 2) + (((uint)edgesLRTB.w));\n"
++    "    //\n"
++    "    // optimized, should be same as above\n"
++    "    edgesLRTB = round( saturate( edgesLRTB ) * 2.9 );\n"
++    "    return dot( edgesLRTB, lpfloat4( 64.0 / 255.0, 16.0 / 255.0, 4.0 / 255.0, 1.0 / 255.0 ) ) ;\n"
++    "}\n"
++    "float3 XeGTAO_CalculateNormal( const float4 edgesLRTB, float3 pixCenterPos, float3 pixLPos, float3 pixRPos, float3 pixTPos, float3 pixBPos )\n"
++    "{\n"
++    "    // Get this pixel's viewspace normal\n"
++    "    float4 acceptedNormals  = saturate( float4( edgesLRTB.x*edgesLRTB.z, edgesLRTB.z*edgesLRTB.y, edgesLRTB.y*edgesLRTB.w, edgesLRTB.w*edgesLRTB.x ) + 0.01 );\n"
++    "    pixLPos = normalize(pixLPos - pixCenterPos);\n"
++    "    pixRPos = normalize(pixRPos - pixCenterPos);\n"
++    "    pixTPos = normalize(pixTPos - pixCenterPos);\n"
++    "    pixBPos = normalize(pixBPos - pixCenterPos);\n"
++    "    float3 pixelNormal =  acceptedNormals.x * cross( pixLPos, pixTPos ) +\n"
++    "                        + acceptedNormals.y * cross( pixTPos, pixRPos ) +\n"
++    "                        + acceptedNormals.z * cross( pixRPos, pixBPos ) +\n"
++    "                        + acceptedNormals.w * cross( pixBPos, pixLPos );\n"
++    "    pixelNormal = normalize( pixelNormal );\n"
++    "    return pixelNormal;\n"
++    "}\n"
++    "#ifdef XE_GTAO_SHOW_DEBUG_VIZ\n"
++    "float4 DbgGetSliceColor(int slice, int sliceCount, bool mirror)\n"
++    "{\n"
++    "    float red = (float)slice / (float)sliceCount; float green = 0.01; float blue = 1.0 - (float)slice / (float)sliceCount;\n"
++    "    return (mirror)?(float4(blue, green, red, 0.9)):(float4(red, green, blue, 0.9));\n"
++    "}\n"
++    "#endif\n"
++    "// http://h14s.p5r.org/2012/09/0x5f3759df.html, [Drobot2014a] Low Level Optimizations for GCN, https://blog.selfshadow.com/publications/s2016-shading-course/activision/s2016_pbs_activision_occlusion.pdf slide 63\n"
++    "lpfloat XeGTAO_FastSqrt( float x )\n"
++    "{\n"
++    "    return (lpfloat)(asfloat( 0x1fbd1df5 + ( asint( x ) >> 1 ) ));\n"
++    "}\n"
++    "// input [-1, 1] and output [0, PI], from https://seblagarde.wordpress.com/2014/12/01/inverse-trigonometric-functions-gpu-optimization-for-amd-gcn-architecture/\n"
++    "lpfloat XeGTAO_FastACos( lpfloat inX )\n"
++    "{\n"
++    "    const lpfloat PI = 3.141593;\n"
++    "    const lpfloat HALF_PI = 1.570796;\n"
++    "    lpfloat x = abs(inX);\n"
++    "    lpfloat res = -0.156583 * x + HALF_PI;\n"
++    "    res *= XeGTAO_FastSqrt(1.0 - x);\n"
++    "    return (inX >= 0) ? res : PI - res;\n"
++    "}\n"
++    "uint XeGTAO_EncodeVisibilityBentNormal( lpfloat visibility, lpfloat3 bentNormal )\n"
++    "{\n"
++    "    return XeGTAO_FLOAT4_to_R8G8B8A8_UNORM( lpfloat4( bentNormal * 0.5 + 0.5, visibility ) );\n"
++    "}\n"
++    "void XeGTAO_DecodeVisibilityBentNormal( const uint packedValue, out lpfloat visibility, out lpfloat3 bentNormal )\n"
++    "{\n"
++    "    lpfloat4 decoded = XeGTAO_R8G8B8A8_UNORM_to_FLOAT4( packedValue );\n"
++    "    bentNormal = decoded.xyz * 2.0.xxx - 1.0.xxx;   // could normalize - don't want to since it's done so many times, better to do it at the final step only\n"
++    "    visibility = decoded.w;\n"
++    "}\n"
++    "void XeGTAO_OutputWorkingTerm( const uint2 pixCoord, lpfloat visibility, lpfloat3 bentNormal, RWTexture2D<uint> outWorkingAOTerm )\n"
++    "{\n"
++    "    visibility = saturate( visibility / lpfloat(XE_GTAO_OCCLUSION_TERM_SCALE) );\n"
++    "#ifdef XE_GTAO_COMPUTE_BENT_NORMALS\n"
++    "    outWorkingAOTerm[pixCoord] = XeGTAO_EncodeVisibilityBentNormal( visibility, bentNormal );\n"
++    "#else\n"
++    "    outWorkingAOTerm[pixCoord] = uint(visibility * 255.0 + 0.5);\n"
++    "#endif\n"
++    "}\n"
++    "// \"Efficiently building a matrix to rotate one vector to another\"\n"
++    "// http://cs.brown.edu/research/pubs/pdfs/1999/Moller-1999-EBA.pdf / https://dl.acm.org/doi/10.1080/10867651.1999.10487509\n"
++    "// (using https://github.com/assimp/assimp/blob/master/include/assimp/matrix3x3.inl#L275 as a code reference as it seems to be best)\n"
++    "lpfloat3x3 XeGTAO_RotFromToMatrix( lpfloat3 from, lpfloat3 to )\n"
++    "{\n"
++    "    const lpfloat e       = dot(from, to);\n"
++    "    const lpfloat f       = abs(e); //(e < 0)? -e:e;\n"
++    "    // WARNING: This has not been tested/worked through, especially not for 16bit floats; seems to work in our special use case (from is always {0, 0, -1}) but wouldn't use it in general\n"
++    "    if( f > lpfloat( 1.0 - 0.0003 ) )\n"
++    "        return lpfloat3x3( 1, 0, 0, 0, 1, 0, 0, 0, 1 );\n"
++    "    const lpfloat3 v      = cross( from, to );\n"
++    "    /* ... use this hand optimized version (9 mults less) */\n"
++    "    const lpfloat h       = (1.0)/(1.0 + e);      /* optimization by Gottfried Chen */\n"
++    "    const lpfloat hvx     = h * v.x;\n"
++    "    const lpfloat hvz     = h * v.z;\n"
++    "    const lpfloat hvxy    = hvx * v.y;\n"
++    "    const lpfloat hvxz    = hvx * v.z;\n"
++    "    const lpfloat hvyz    = hvz * v.y;\n"
++    "    lpfloat3x3 mtx;\n"
++    "    mtx[0][0] = e + hvx * v.x;\n"
++    "    mtx[0][1] = hvxy - v.z;\n"
++    "    mtx[0][2] = hvxz + v.y;\n"
++    "    mtx[1][0] = hvxy + v.z;\n"
++    "    mtx[1][1] = e + h * v.y * v.y;\n"
++    "    mtx[1][2] = hvyz - v.x;\n"
++    "    mtx[2][0] = hvxz - v.y;\n"
++    "    mtx[2][1] = hvyz + v.x;\n"
++    "    mtx[2][2] = e + hvz * v.z;\n"
++    "    return mtx;\n"
++    "}\n"
++    "void XeGTAO_MainPass( const uint2 pixCoord, lpfloat sliceCount, lpfloat stepsPerSlice, const lpfloat2 localNoise, lpfloat3 viewspaceNormal, const GTAOConstants consts,\n"
++    "    Texture2D<lpfloat> sourceViewspaceDepth, SamplerState depthSampler, RWTexture2D<uint> outWorkingAOTerm, RWTexture2D<unorm float> outWorkingEdges )\n"
++    "{\n"
++    "    float2 normalizedScreenPos = (pixCoord + 0.5.xx) * consts.ViewportPixelSize;\n"
++    "    lpfloat4 valuesUL   = sourceViewspaceDepth.GatherRed( depthSampler, float2( pixCoord * consts.ViewportPixelSize )               );\n"
++    "    lpfloat4 valuesBR   = sourceViewspaceDepth.GatherRed( depthSampler, float2( pixCoord * consts.ViewportPixelSize ), int2( 1, 1 ) );\n"
++    "    // viewspace Z at the center\n"
++    "    lpfloat viewspaceZ  = valuesUL.y; //sourceViewspaceDepth.SampleLevel( depthSampler, normalizedScreenPos, 0 ).x;\n"
++    "    // viewspace Zs left top right bottom\n"
++    "    const lpfloat pixLZ = valuesUL.x;\n"
++    "    const lpfloat pixTZ = valuesUL.z;\n"
++    "    const lpfloat pixRZ = valuesBR.z;\n"
++    "    const lpfloat pixBZ = valuesBR.x;\n"
++    "    lpfloat4 edgesLRTB  = XeGTAO_CalculateEdges( (lpfloat)viewspaceZ, (lpfloat)pixLZ, (lpfloat)pixRZ, (lpfloat)pixTZ, (lpfloat)pixBZ );\n"
++    "    outWorkingEdges[pixCoord] = XeGTAO_PackEdges(edgesLRTB);\n"
++    "	// Generating screen space normals in-place is faster than generating normals in a separate pass but requires\n"
++    "	// use of 32bit depth buffer (16bit works but visibly degrades quality) which in turn slows everything down. So to\n"
++    "	// reduce complexity and allow for screen space normal reuse by other effects, we've pulled it out into a separate\n"
++    "	// pass.\n"
++    "	// However, we leave this code in, in case anyone has a use-case where it fits better.\n"
++    "#ifdef XE_GTAO_GENERATE_NORMALS_INPLACE\n"
++    "    float3 CENTER   = XeGTAO_ComputeViewspacePosition( normalizedScreenPos, viewspaceZ, consts );\n"
++    "    float3 LEFT     = XeGTAO_ComputeViewspacePosition( normalizedScreenPos + float2(-1,  0) * consts.ViewportPixelSize, pixLZ, consts );\n"
++    "    float3 RIGHT    = XeGTAO_ComputeViewspacePosition( normalizedScreenPos + float2( 1,  0) * consts.ViewportPixelSize, pixRZ, consts );\n"
++    "    float3 TOP      = XeGTAO_ComputeViewspacePosition( normalizedScreenPos + float2( 0, -1) * consts.ViewportPixelSize, pixTZ, consts );\n"
++    "    float3 BOTTOM   = XeGTAO_ComputeViewspacePosition( normalizedScreenPos + float2( 0,  1) * consts.ViewportPixelSize, pixBZ, consts );\n"
++    "    viewspaceNormal = (lpfloat3)XeGTAO_CalculateNormal( edgesLRTB, CENTER, LEFT, RIGHT, TOP, BOTTOM );\n"
++    "#endif\n"
++    "    // Move center pixel slightly towards camera to avoid imprecision artifacts due to depth buffer imprecision; offset depends on depth texture format used\n"
++    "#ifdef XE_GTAO_FP32_DEPTHS\n"
++    "    viewspaceZ *= 0.99999;     // this is good for FP32 depth buffer\n"
++    "#else\n"
++    "    viewspaceZ *= 0.99920;     // this is good for FP16 depth buffer\n"
++    "#endif\n"
++    "    const float3 pixCenterPos   = XeGTAO_ComputeViewspacePosition( normalizedScreenPos, viewspaceZ, consts );\n"
++    "    const lpfloat3 viewVec      = (lpfloat3)normalize(-pixCenterPos);\n"
++    "    // prevents normals that are facing away from the view vector - xeGTAO struggles with extreme cases, but in Vanilla it seems rare so it's disabled by default\n"
++    "    // viewspaceNormal = normalize( viewspaceNormal + max( 0, -dot( viewspaceNormal, viewVec ) ) * viewVec );\n"
++    "#ifdef XE_GTAO_SHOW_NORMALS\n"
++    "    g_outputDbgImage[pixCoord] = float4( DisplayNormalSRGB( viewspaceNormal.xyz ), 1 );\n"
++    "#endif\n"
++    "#ifdef XE_GTAO_SHOW_EDGES\n"
++    "    g_outputDbgImage[pixCoord] = 1.0 - float4( edgesLRTB.x, edgesLRTB.y * 0.5 + edgesLRTB.w * 0.5, edgesLRTB.z, 1.0 );\n"
++    "#endif\n"
++    "#if XE_GTAO_USE_DEFAULT_CONSTANTS != 0\n"
++    "    const lpfloat effectRadius              = (lpfloat)consts.EffectRadius * (lpfloat)XE_GTAO_DEFAULT_RADIUS_MULTIPLIER;\n"
++    "    const lpfloat sampleDistributionPower   = (lpfloat)XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER;\n"
++    "    const lpfloat thinOccluderCompensation  = (lpfloat)XE_GTAO_DEFAULT_THIN_OCCLUDER_COMPENSATION;\n"
++    "    const lpfloat falloffRange              = (lpfloat)XE_GTAO_DEFAULT_FALLOFF_RANGE * effectRadius;\n"
++    "#else\n"
++    "    const lpfloat effectRadius              = (lpfloat)consts.EffectRadius * (lpfloat)consts.RadiusMultiplier;\n"
++    "    const lpfloat sampleDistributionPower   = (lpfloat)consts.SampleDistributionPower;\n"
++    "    const lpfloat thinOccluderCompensation  = (lpfloat)consts.ThinOccluderCompensation;\n"
++    "    const lpfloat falloffRange              = (lpfloat)consts.EffectFalloffRange * effectRadius;\n"
++    "#endif\n"
++    "    const lpfloat falloffFrom       = effectRadius * ((lpfloat)1-(lpfloat)consts.EffectFalloffRange);\n"
++    "    // fadeout precompute optimisation\n"
++    "    const lpfloat falloffMul        = (lpfloat)-1.0 / ( falloffRange );\n"
++    "    const lpfloat falloffAdd        = falloffFrom / ( falloffRange ) + (lpfloat)1.0;\n"
++    "    lpfloat visibility = 0;\n"
++    "#ifdef XE_GTAO_COMPUTE_BENT_NORMALS\n"
++    "    lpfloat3 bentNormal = 0;\n"
++    "#else\n"
++    "    lpfloat3 bentNormal = viewspaceNormal;\n"
++    "#endif\n"
++    "#ifdef XE_GTAO_SHOW_DEBUG_VIZ\n"
++    "    float3 dbgWorldPos          = mul(g_globals.ViewInv, float4(pixCenterPos, 1)).xyz;\n"
++    "#endif\n"
++    "    // see \"Algorithm 1\" in https://www.activision.com/cdn/research/Practical_Real_Time_Strategies_for_Accurate_Indirect_Occlusion_NEW%20VERSION_COLOR.pdf\n"
++    "    {\n"
++    "        const lpfloat noiseSlice  = (lpfloat)localNoise.x;\n"
++    "        const lpfloat noiseSample = (lpfloat)localNoise.y;\n"
++    "        // quality settings / tweaks / hacks\n"
++    "        const lpfloat pixelTooCloseThreshold  = 1.3;      // if the offset is under approx pixel size (pixelTooCloseThreshold), push it out to the minimum distance\n"
++    "        // approx viewspace pixel size at pixCoord; approximation of NDCToViewspace( normalizedScreenPos.xy + consts.ViewportPixelSize.xy, pixCenterPos.z ).xy - pixCenterPos.xy;\n"
++    "        const float2 pixelDirRBViewspaceSizeAtCenterZ = viewspaceZ.xx * consts.NDCToViewMul_x_PixelSize;\n"
++    "        lpfloat screenspaceRadius   = effectRadius / (lpfloat)pixelDirRBViewspaceSizeAtCenterZ.x;\n"
++    "        // fade out for small screen radii\n"
++    "        visibility += saturate((10 - screenspaceRadius)/100)*0.5;\n"
++    "#if 0   // sensible early-out for even more performance; disabled because not yet tested\n"
++    "        [branch]\n"
++    "        if( screenspaceRadius < pixelTooCloseThreshold )\n"
++    "        {\n"
++    "            XeGTAO_OutputWorkingTerm( pixCoord, 1, viewspaceNormal, outWorkingAOTerm );\n"
++    "            return;\n"
++    "        }\n"
++    "#endif\n"
++    "#ifdef XE_GTAO_SHOW_DEBUG_VIZ\n"
++    "        [branch] if (IsUnderCursorRange(pixCoord, int2(1, 1)))\n"
++    "        {\n"
++    "            float3 dbgWorldNorm     = mul((float3x3)g_globals.ViewInv, viewspaceNormal).xyz;\n"
++    "            float3 dbgWorldViewVec  = mul((float3x3)g_globals.ViewInv, viewVec).xyz;\n"
++    "            //DebugDraw3DArrow(dbgWorldPos, dbgWorldPos + 0.5 * dbgWorldViewVec, 0.02, float4(0, 1, 0, 0.95));\n"
++    "            //DebugDraw2DCircle(pixCoord, screenspaceRadius, float4(1, 0, 0.2, 1));\n"
++    "            DebugDraw3DSphere(dbgWorldPos, effectRadius, float4(1, 0.2, 0, 0.1));\n"
++    "            //DebugDraw3DText(dbgWorldPos, float2(0, 0), float4(0.6, 0.3, 0.3, 1), float4( pixelDirRBViewspaceSizeAtCenterZ.xy, 0, screenspaceRadius) );\n"
++    "        }\n"
++    "#endif\n"
++    "        // this is the min distance to start sampling from to avoid sampling from the center pixel (no useful data obtained from sampling center pixel)\n"
++    "        const lpfloat minS = (lpfloat)pixelTooCloseThreshold / screenspaceRadius;\n"
++    "        //[unroll]\n"
++    "        for( lpfloat slice = 0; slice < sliceCount; slice++ )\n"
++    "        {\n"
++    "            lpfloat sliceK = (slice+noiseSlice) / sliceCount;\n"
++    "            // lines 5, 6 from the paper\n"
++    "            lpfloat phi = sliceK * XE_GTAO_PI;\n"
++    "            lpfloat cosPhi = cos(phi);\n"
++    "            lpfloat sinPhi = sin(phi);\n"
++    "            lpfloat2 omega = lpfloat2(cosPhi, -sinPhi);       //lpfloat2 on omega causes issues with big radii\n"
++    "            // convert to screen units (pixels) for later use\n"
++    "            omega *= screenspaceRadius;\n"
++    "            // line 8 from the paper\n"
++    "            const lpfloat3 directionVec = lpfloat3(cosPhi, sinPhi, 0);\n"
++    "            // line 9 from the paper\n"
++    "            const lpfloat3 orthoDirectionVec = directionVec - (dot(directionVec, viewVec) * viewVec);\n"
++    "            // line 10 from the paper\n"
++    "            //axisVec is orthogonal to directionVec and viewVec, used to define projectedNormal\n"
++    "            const lpfloat3 axisVec = normalize( cross(orthoDirectionVec, viewVec) );\n"
++    "            // alternative line 9 from the paper\n"
++    "            // float3 orthoDirectionVec = cross( viewVec, axisVec );\n"
++    "            // line 11 from the paper\n"
++    "            lpfloat3 projectedNormalVec = viewspaceNormal - axisVec * dot(viewspaceNormal, axisVec);\n"
++    "            // line 13 from the paper\n"
++    "            lpfloat signNorm = (lpfloat)sign( dot( orthoDirectionVec, projectedNormalVec ) );\n"
++    "            // line 14 from the paper\n"
++    "            lpfloat projectedNormalVecLength = length(projectedNormalVec);\n"
++    "            lpfloat cosNorm = (lpfloat)saturate(dot(projectedNormalVec, viewVec) / projectedNormalVecLength);\n"
++    "            // line 15 from the paper\n"
++    "            lpfloat n = signNorm * XeGTAO_FastACos(cosNorm);\n"
++    "            // this is a lower weight target; not using -1 as in the original paper because it is under horizon, so a 'weight' has different meaning based on the normal\n"
++    "            const lpfloat lowHorizonCos0  = cos(n+XE_GTAO_PI_HALF);\n"
++    "            const lpfloat lowHorizonCos1  = cos(n-XE_GTAO_PI_HALF);\n"
++    "            // lines 17, 18 from the paper, manually unrolled the 'side' loop\n"
++    "            lpfloat horizonCos0           = lowHorizonCos0; //-1;\n"
++    "            lpfloat horizonCos1           = lowHorizonCos1; //-1;\n"
++    "            [unroll]\n"
++    "            for( lpfloat step = 0; step < stepsPerSlice; step++ )\n"
++    "            {\n"
++    "                // R1 sequence (http://extremelearning.com.au/unreasonable-effectiveness-of-quasirandom-sequences/)\n"
++    "                const lpfloat stepBaseNoise = lpfloat(slice + step * stepsPerSlice) * 0.6180339887498948482; // <- this should unroll\n"
++    "                lpfloat stepNoise = frac(noiseSample + stepBaseNoise);\n"
++    "                // approx line 20 from the paper, with added noise\n"
++    "                lpfloat s = (step+stepNoise) / (stepsPerSlice); // + (lpfloat2)1e-6f);\n"
++    "                // additional distribution modifier\n"
++    "                s       = (lpfloat)pow( s, (lpfloat)sampleDistributionPower );\n"
++    "                // avoid sampling center pixel\n"
++    "                s       += minS;\n"
++    "                // approx lines 21-22 from the paper, unrolled\n"
++    "                lpfloat2 sampleOffset = s * omega;\n"
++    "                lpfloat sampleOffsetLength = length( sampleOffset );\n"
++    "                // note: when sampling, using point_point_point or point_point_linear sampler works, but linear_linear_linear will cause unwanted interpolation between neighbouring depth values on the same MIP level!\n"
++    "                const lpfloat mipLevel    = (lpfloat)clamp( log2( sampleOffsetLength ) - consts.DepthMIPSamplingOffset, 0, XE_GTAO_DEPTH_MIP_LEVELS );\n"
++    "                // Snap to pixel center (more correct direction math, avoids artifacts due to sampling pos not matching depth texel center - messes up slope - but adds other\n"
++    "                // artifacts due to them being pushed off the slice). Also use full precision for high res cases.\n"
++    "                sampleOffset = round(sampleOffset) * (lpfloat2)consts.ViewportPixelSize;\n"
++    "#ifdef XE_GTAO_SHOW_DEBUG_VIZ\n"
++    "                int mipLevelU = (int)round(mipLevel);\n"
++    "                float4 mipColor = saturate( float4( mipLevelU>=3, mipLevelU>=1 && mipLevelU<=3, mipLevelU<=1, 1.0 ) );\n"
++    "                if( all( sampleOffset == 0 ) )\n"
++    "                    DebugDraw2DText( pixCoord, float4( 1, 0, 0, 1), pixelTooCloseThreshold );\n"
++    "                [branch] if (IsUnderCursorRange(pixCoord, int2(1, 1)))\n"
++    "                {\n"
++    "                    //DebugDraw2DText( (normalizedScreenPos + sampleOffset) * consts.ViewportSize, mipColor, mipLevelU );\n"
++    "                    //DebugDraw2DText( (normalizedScreenPos + sampleOffset) * consts.ViewportSize, mipColor, (uint)slice );\n"
++    "                    //DebugDraw2DText( (normalizedScreenPos - sampleOffset) * consts.ViewportSize, mipColor, (uint)slice );\n"
++    "                    //DebugDraw2DText( (normalizedScreenPos - sampleOffset) * consts.ViewportSize, saturate( float4( mipLevelU>=3, mipLevelU>=1 && mipLevelU<=3, mipLevelU<=1, 1.0 ) ), mipLevelU );\n"
++    "                }\n"
++    "#endif\n"
++    "                float2 sampleScreenPos0 = normalizedScreenPos + sampleOffset;\n"
++    "                float  SZ0 = sourceViewspaceDepth.SampleLevel( depthSampler, sampleScreenPos0, mipLevel ).x;\n"
++    "                float3 samplePos0 = XeGTAO_ComputeViewspacePosition( sampleScreenPos0, SZ0, consts );\n"
++    "                float2 sampleScreenPos1 = normalizedScreenPos - sampleOffset;\n"
++    "                float  SZ1 = sourceViewspaceDepth.SampleLevel( depthSampler, sampleScreenPos1, mipLevel ).x;\n"
++    "                float3 samplePos1 = XeGTAO_ComputeViewspacePosition( sampleScreenPos1, SZ1, consts );\n"
++    "                float3 sampleDelta0     = (samplePos0 - float3(pixCenterPos)); // using lpfloat for sampleDelta causes precision issues\n"
++    "                float3 sampleDelta1     = (samplePos1 - float3(pixCenterPos)); // using lpfloat for sampleDelta causes precision issues\n"
++    "                lpfloat sampleDist0     = (lpfloat)length( sampleDelta0 );\n"
++    "                lpfloat sampleDist1     = (lpfloat)length( sampleDelta1 );\n"
++    "                // approx lines 23, 24 from the paper, unrolled\n"
++    "                lpfloat3 sampleHorizonVec0 = (lpfloat3)(sampleDelta0 / sampleDist0);\n"
++    "                lpfloat3 sampleHorizonVec1 = (lpfloat3)(sampleDelta1 / sampleDist1);\n"
++    "                // any sample out of radius should be discarded - also use fallof range for smooth transitions; this is a modified idea from \"4.3 Implementation details, Bounding the sampling area\"\n"
++    "#if XE_GTAO_USE_DEFAULT_CONSTANTS != 0 && XE_GTAO_DEFAULT_THIN_OBJECT_HEURISTIC == 0\n"
++    "                lpfloat weight0         = saturate( sampleDist0 * falloffMul + falloffAdd );\n"
++    "                lpfloat weight1         = saturate( sampleDist1 * falloffMul + falloffAdd );\n"
++    "#else\n"
++    "                // this is our own thickness heuristic that relies on sooner discarding samples behind the center\n"
++    "                lpfloat falloffBase0    = length( lpfloat3(sampleDelta0.x, sampleDelta0.y, sampleDelta0.z * (1+thinOccluderCompensation) ) );\n"
++    "                lpfloat falloffBase1    = length( lpfloat3(sampleDelta1.x, sampleDelta1.y, sampleDelta1.z * (1+thinOccluderCompensation) ) );\n"
++    "                lpfloat weight0         = saturate( falloffBase0 * falloffMul + falloffAdd );\n"
++    "                lpfloat weight1         = saturate( falloffBase1 * falloffMul + falloffAdd );\n"
++    "#endif\n"
++    "                // sample horizon cos\n"
++    "                lpfloat shc0 = (lpfloat)dot(sampleHorizonVec0, viewVec);\n"
++    "                lpfloat shc1 = (lpfloat)dot(sampleHorizonVec1, viewVec);\n"
++    "                // discard unwanted samples\n"
++    "                shc0 = lerp( lowHorizonCos0, shc0, weight0 ); // this would be more correct but too expensive: cos(lerp( acos(lowHorizonCos0), acos(shc0), weight0 ));\n"
++    "                shc1 = lerp( lowHorizonCos1, shc1, weight1 ); // this would be more correct but too expensive: cos(lerp( acos(lowHorizonCos1), acos(shc1), weight1 ));\n"
++    "                // thickness heuristic - see \"4.3 Implementation details, Height-field assumption considerations\"\n"
++    "#if 0   // (disabled, not used) this should match the paper\n"
++    "                lpfloat newhorizonCos0 = max( horizonCos0, shc0 );\n"
++    "                lpfloat newhorizonCos1 = max( horizonCos1, shc1 );\n"
++    "                horizonCos0 = (horizonCos0 > shc0)?( lerp( newhorizonCos0, shc0, thinOccluderCompensation ) ):( newhorizonCos0 );\n"
++    "                horizonCos1 = (horizonCos1 > shc1)?( lerp( newhorizonCos1, shc1, thinOccluderCompensation ) ):( newhorizonCos1 );\n"
++    "#elif 0 // (disabled, not used) this is slightly different from the paper but cheaper and provides very similar results\n"
++    "                horizonCos0 = lerp( max( horizonCos0, shc0 ), shc0, thinOccluderCompensation );\n"
++    "                horizonCos1 = lerp( max( horizonCos1, shc1 ), shc1, thinOccluderCompensation );\n"
++    "#else   // this is a version where thicknessHeuristic is completely disabled\n"
++    "                horizonCos0 = max( horizonCos0, shc0 );\n"
++    "                horizonCos1 = max( horizonCos1, shc1 );\n"
++    "#endif\n"
++    "#ifdef XE_GTAO_SHOW_DEBUG_VIZ\n"
++    "                [branch] if (IsUnderCursorRange(pixCoord, int2(1, 1)))\n"
++    "                {\n"
++    "                    float3 WS_samplePos0 = mul(g_globals.ViewInv, float4(samplePos0, 1)).xyz;\n"
++    "                    float3 WS_samplePos1 = mul(g_globals.ViewInv, float4(samplePos1, 1)).xyz;\n"
++    "                    float3 WS_sampleHorizonVec0 = mul( (float3x3)g_globals.ViewInv, sampleHorizonVec0).xyz;\n"
++    "                    float3 WS_sampleHorizonVec1 = mul( (float3x3)g_globals.ViewInv, sampleHorizonVec1).xyz;\n"
++    "                    // DebugDraw3DSphere( WS_samplePos0, effectRadius * 0.02, DbgGetSliceColor(slice, sliceCount, false) );\n"
++    "                    // DebugDraw3DSphere( WS_samplePos1, effectRadius * 0.02, DbgGetSliceColor(slice, sliceCount, true) );\n"
++    "                    DebugDraw3DSphere( WS_samplePos0, effectRadius * 0.02, mipColor );\n"
++    "                    DebugDraw3DSphere( WS_samplePos1, effectRadius * 0.02, mipColor );\n"
++    "                    // DebugDraw3DArrow( WS_samplePos0, WS_samplePos0 - WS_sampleHorizonVec0, 0.002, float4(1, 0, 0, 1 ) );\n"
++    "                    // DebugDraw3DArrow( WS_samplePos1, WS_samplePos1 - WS_sampleHorizonVec1, 0.002, float4(1, 0, 0, 1 ) );\n"
++    "                    // DebugDraw3DText( WS_samplePos0, float2(0,  0), float4( 1, 0, 0, 1), weight0 );\n"
++    "                    // DebugDraw3DText( WS_samplePos1, float2(0,  0), float4( 1, 0, 0, 1), weight1 );\n"
++    "                    // DebugDraw2DText( float2( 500, 94+(step+slice*3)*12 ), float4( 0, 1, 0, 1 ), float4( projectedNormalVecLength, 0, horizonCos0, horizonCos1 ) );\n"
++    "                }\n"
++    "#endif\n"
++    "            }\n"
++    "#if 1       // I can't figure out the slight overdarkening on high slopes, so I'm adding this fudge - in the training set, 0.05 is close (PSNR 21.34) to disabled (PSNR 21.45)\n"
++    "            projectedNormalVecLength = lerp( projectedNormalVecLength, 1, 0.05 );\n"
++    "#endif\n"
++    "            // line ~27, unrolled\n"
++    "            lpfloat h0 = -XeGTAO_FastACos((lpfloat)horizonCos1);\n"
++    "            lpfloat h1 = XeGTAO_FastACos((lpfloat)horizonCos0);\n"
++    "#if 0       // we can skip clamping for a tiny little bit more performance\n"
++    "            h0 = n + clamp( h0-n, (lpfloat)-XE_GTAO_PI_HALF, (lpfloat)XE_GTAO_PI_HALF );\n"
++    "            h1 = n + clamp( h1-n, (lpfloat)-XE_GTAO_PI_HALF, (lpfloat)XE_GTAO_PI_HALF );\n"
++    "#endif\n"
++    "            lpfloat iarc0 = ((lpfloat)cosNorm + (lpfloat)2 * (lpfloat)h0 * (lpfloat)sin(n)-(lpfloat)cos((lpfloat)2 * (lpfloat)h0-n))/(lpfloat)4;\n"
++    "            lpfloat iarc1 = ((lpfloat)cosNorm + (lpfloat)2 * (lpfloat)h1 * (lpfloat)sin(n)-(lpfloat)cos((lpfloat)2 * (lpfloat)h1-n))/(lpfloat)4;\n"
++    "            lpfloat localVisibility = (lpfloat)projectedNormalVecLength * (lpfloat)(iarc0+iarc1);\n"
++    "            visibility += localVisibility;\n"
++    "#ifdef XE_GTAO_COMPUTE_BENT_NORMALS\n"
++    "            // see \"Algorithm 2 Extension that computes bent normals b.\"\n"
++    "            lpfloat t0 = (6*sin(h0-n)-sin(3*h0-n)+6*sin(h1-n)-sin(3*h1-n)+16*sin(n)-3*(sin(h0+n)+sin(h1+n)))/12;\n"
++    "            lpfloat t1 = (-cos(3 * h0-n)-cos(3 * h1-n) +8 * cos(n)-3 * (cos(h0+n) +cos(h1+n)))/12;\n"
++    "            lpfloat3 localBentNormal = lpfloat3( directionVec.x * (lpfloat)t0, directionVec.y * (lpfloat)t0, -lpfloat(t1) );\n"
++    "            localBentNormal = (lpfloat3)mul( XeGTAO_RotFromToMatrix( lpfloat3(0,0,-1), viewVec ), localBentNormal ) * projectedNormalVecLength;\n"
++    "            bentNormal += localBentNormal;\n"
++    "#endif\n"
++    "        }\n"
++    "        visibility /= (lpfloat)sliceCount;\n"
++    "        visibility = pow( visibility, (lpfloat)consts.FinalValuePower );\n"
++    "        visibility = max( (lpfloat)0.03, visibility ); // disallow total occlusion (which wouldn't make any sense anyhow since pixel is visible but also helps with packing bent normals)\n"
++    "#ifdef XE_GTAO_COMPUTE_BENT_NORMALS\n"
++    "        bentNormal = normalize(bentNormal) ;\n"
++    "#endif\n"
++    "    }\n"
++    "#if defined(XE_GTAO_SHOW_DEBUG_VIZ) && defined(XE_GTAO_COMPUTE_BENT_NORMALS)\n"
++    "    [branch] if (IsUnderCursorRange(pixCoord, int2(1, 1)))\n"
++    "    {\n"
++    "        float3 dbgWorldViewNorm = mul((float3x3)g_globals.ViewInv, viewspaceNormal).xyz;\n"
++    "        float3 dbgWorldBentNorm = mul((float3x3)g_globals.ViewInv, bentNormal).xyz;\n"
++    "        DebugDraw3DSphereCone( dbgWorldPos, dbgWorldViewNorm, 0.3, VA_PI*0.5 - acos(saturate(visibility)), float4( 0.2, 0.2, 0.2, 0.5 ) );\n"
++    "        DebugDraw3DSphereCone( dbgWorldPos, dbgWorldBentNorm, 0.3, VA_PI*0.5 - acos(saturate(visibility)), float4( 0.0, 1.0, 0.0, 0.7 ) );\n"
++    "    }\n"
++    "#endif\n"
++    "    XeGTAO_OutputWorkingTerm( pixCoord, visibility, bentNormal, outWorkingAOTerm );\n"
++    "}\n"
++    "// weighted average depth filter\n"
++    "lpfloat XeGTAO_DepthMIPFilter( lpfloat depth0, lpfloat depth1, lpfloat depth2, lpfloat depth3, const GTAOConstants consts )\n"
++    "{\n"
++    "    lpfloat maxDepth = max( max( depth0, depth1 ), max( depth2, depth3 ) );\n"
++    "    const lpfloat depthRangeScaleFactor = 0.75; // found empirically :)\n"
++    "#if XE_GTAO_USE_DEFAULT_CONSTANTS != 0\n"
++    "    const lpfloat effectRadius              = depthRangeScaleFactor * (lpfloat)consts.EffectRadius * (lpfloat)XE_GTAO_DEFAULT_RADIUS_MULTIPLIER;\n"
++    "    const lpfloat falloffRange              = (lpfloat)XE_GTAO_DEFAULT_FALLOFF_RANGE * effectRadius;\n"
++    "#else\n"
++    "    const lpfloat effectRadius              = depthRangeScaleFactor * (lpfloat)consts.EffectRadius * (lpfloat)consts.RadiusMultiplier;\n"
++    "    const lpfloat falloffRange              = (lpfloat)consts.EffectFalloffRange * effectRadius;\n"
++    "#endif\n"
++    "    const lpfloat falloffFrom       = effectRadius * ((lpfloat)1-(lpfloat)consts.EffectFalloffRange);\n"
++    "    // fadeout precompute optimisation\n"
++    "    const lpfloat falloffMul        = (lpfloat)-1.0 / ( falloffRange );\n"
++    "    const lpfloat falloffAdd        = falloffFrom / ( falloffRange ) + (lpfloat)1.0;\n"
++    "    lpfloat weight0 = saturate( (maxDepth-depth0) * falloffMul + falloffAdd );\n"
++    "    lpfloat weight1 = saturate( (maxDepth-depth1) * falloffMul + falloffAdd );\n"
++    "    lpfloat weight2 = saturate( (maxDepth-depth2) * falloffMul + falloffAdd );\n"
++    "    lpfloat weight3 = saturate( (maxDepth-depth3) * falloffMul + falloffAdd );\n"
++    "    lpfloat weightSum = weight0 + weight1 + weight2 + weight3;\n"
++    "    return (weight0 * depth0 + weight1 * depth1 + weight2 * depth2 + weight3 * depth3) / weightSum;\n"
++    "}\n"
++    "// This is also a good place to do non-linear depth conversion for cases where one wants the 'radius' (effectively the threshold between near-field and far-field GI),\n"
++    "// is required to be non-linear (i.e. very large outdoors environments).\n"
++    "lpfloat XeGTAO_ClampDepth( float depth )\n"
++    "{\n"
++    "#ifdef XE_GTAO_USE_HALF_FLOAT_PRECISION\n"
++    "    return (lpfloat)clamp( depth, 0.0, 65504.0 );\n"
++    "#else\n"
++    "    return clamp( depth, 0.0, 3.402823466e+38 );\n"
++    "#endif\n"
++    "}\n"
++    "groupshared lpfloat g_scratchDepths[8][8];\n"
++    "void XeGTAO_PrefilterDepths16x16( uint2 dispatchThreadID /*: SV_DispatchThreadID*/, uint2 groupThreadID /*: SV_GroupThreadID*/, const GTAOConstants consts, Texture2D<float> sourceNDCDepth, SamplerState depthSampler, RWTexture2D<lpfloat> outDepth0, RWTexture2D<lpfloat> outDepth1, RWTexture2D<lpfloat> outDepth2, RWTexture2D<lpfloat> outDepth3, RWTexture2D<lpfloat> outDepth4 )\n"
++    "{\n"
++    "    // MIP 0\n"
++    "    const uint2 baseCoord = dispatchThreadID;\n"
++    "    const uint2 pixCoord = baseCoord * 2;\n"
++    "    float4 depths4 = sourceNDCDepth.GatherRed( depthSampler, float2( pixCoord * consts.ViewportPixelSize ), int2(1,1) );\n"
++    "    lpfloat depth0 = XeGTAO_ClampDepth( XeGTAO_ScreenSpaceToViewSpaceDepth( depths4.w, consts ) );\n"
++    "    lpfloat depth1 = XeGTAO_ClampDepth( XeGTAO_ScreenSpaceToViewSpaceDepth( depths4.z, consts ) );\n"
++    "    lpfloat depth2 = XeGTAO_ClampDepth( XeGTAO_ScreenSpaceToViewSpaceDepth( depths4.x, consts ) );\n"
++    "    lpfloat depth3 = XeGTAO_ClampDepth( XeGTAO_ScreenSpaceToViewSpaceDepth( depths4.y, consts ) );\n"
++    "    outDepth0[ pixCoord + uint2(0, 0) ] = (lpfloat)depth0;\n"
++    "    outDepth0[ pixCoord + uint2(1, 0) ] = (lpfloat)depth1;\n"
++    "    outDepth0[ pixCoord + uint2(0, 1) ] = (lpfloat)depth2;\n"
++    "    outDepth0[ pixCoord + uint2(1, 1) ] = (lpfloat)depth3;\n"
++    "    // MIP 1\n"
++    "    lpfloat dm1 = XeGTAO_DepthMIPFilter( depth0, depth1, depth2, depth3, consts );\n"
++    "    outDepth1[ baseCoord ] = (lpfloat)dm1;\n"
++    "    g_scratchDepths[ groupThreadID.x ][ groupThreadID.y ] = dm1;\n"
++    "    GroupMemoryBarrierWithGroupSync( );\n"
++    "    // MIP 2\n"
++    "    [branch]\n"
++    "    if( all( ( groupThreadID.xy % uint2(2, 2) ) == 0 ) )\n"
++    "    {\n"
++    "        lpfloat inTL = g_scratchDepths[groupThreadID.x+0][groupThreadID.y+0];\n"
++    "        lpfloat inTR = g_scratchDepths[groupThreadID.x+1][groupThreadID.y+0];\n"
++    "        lpfloat inBL = g_scratchDepths[groupThreadID.x+0][groupThreadID.y+1];\n"
++    "        lpfloat inBR = g_scratchDepths[groupThreadID.x+1][groupThreadID.y+1];\n"
++    "        lpfloat dm2 = XeGTAO_DepthMIPFilter( inTL, inTR, inBL, inBR, consts );\n"
++    "        outDepth2[ baseCoord / 2 ] = (lpfloat)dm2;\n"
++    "        g_scratchDepths[ groupThreadID.x ][ groupThreadID.y ] = dm2;\n"
++    "    }\n"
++    "    GroupMemoryBarrierWithGroupSync( );\n"
++    "    // MIP 3\n"
++    "    [branch]\n"
++    "    if( all( ( groupThreadID.xy % uint2(4, 4) ) == 0 ) )\n"
++    "    {\n"
++    "        lpfloat inTL = g_scratchDepths[groupThreadID.x+0][groupThreadID.y+0];\n"
++    "        lpfloat inTR = g_scratchDepths[groupThreadID.x+2][groupThreadID.y+0];\n"
++    "        lpfloat inBL = g_scratchDepths[groupThreadID.x+0][groupThreadID.y+2];\n"
++    "        lpfloat inBR = g_scratchDepths[groupThreadID.x+2][groupThreadID.y+2];\n"
++    "        lpfloat dm3 = XeGTAO_DepthMIPFilter( inTL, inTR, inBL, inBR, consts );\n"
++    "        outDepth3[ baseCoord / 4 ] = (lpfloat)dm3;\n"
++    "        g_scratchDepths[ groupThreadID.x ][ groupThreadID.y ] = dm3;\n"
++    "    }\n"
++    "    GroupMemoryBarrierWithGroupSync( );\n"
++    "    // MIP 4\n"
++    "    [branch]\n"
++    "    if( all( ( groupThreadID.xy % uint2(8, 8) ) == 0 ) )\n"
++    "    {\n"
++    "        lpfloat inTL = g_scratchDepths[groupThreadID.x+0][groupThreadID.y+0];\n"
++    "        lpfloat inTR = g_scratchDepths[groupThreadID.x+4][groupThreadID.y+0];\n"
++    "        lpfloat inBL = g_scratchDepths[groupThreadID.x+0][groupThreadID.y+4];\n"
++    "        lpfloat inBR = g_scratchDepths[groupThreadID.x+4][groupThreadID.y+4];\n"
++    "        lpfloat dm4 = XeGTAO_DepthMIPFilter( inTL, inTR, inBL, inBR, consts );\n"
++    "        outDepth4[ baseCoord / 8 ] = (lpfloat)dm4;\n"
++    "        //g_scratchDepths[ groupThreadID.x ][ groupThreadID.y ] = dm4;\n"
++    "    }\n"
++    "}\n"
++    "lpfloat4 XeGTAO_UnpackEdges( lpfloat _packedVal )\n"
++    "{\n"
++    "    uint packedVal = (uint)(_packedVal * 255.5);\n"
++    "    lpfloat4 edgesLRTB;\n"
++    "    edgesLRTB.x = lpfloat((packedVal >> 6) & 0x03) / 3.0;          // there's really no need for mask (as it's an 8 bit input) but I'll leave it in so it doesn't cause any trouble in the future\n"
++    "    edgesLRTB.y = lpfloat((packedVal >> 4) & 0x03) / 3.0;\n"
++    "    edgesLRTB.z = lpfloat((packedVal >> 2) & 0x03) / 3.0;\n"
++    "    edgesLRTB.w = lpfloat((packedVal >> 0) & 0x03) / 3.0;\n"
++    "    return saturate( edgesLRTB );\n"
++    "}\n"
++    "#ifdef XE_GTAO_COMPUTE_BENT_NORMALS\n"
++    "typedef lpfloat4 AOTermType;            // .xyz is bent normal, .w is visibility term\n"
++    "#else\n"
++    "typedef lpfloat AOTermType;             // .x is visibility term\n"
++    "#endif\n"
++    "void XeGTAO_AddSample( AOTermType ssaoValue, lpfloat edgeValue, inout AOTermType sum, inout lpfloat sumWeight )\n"
++    "{\n"
++    "    lpfloat weight = edgeValue;\n"
++    "    sum += (weight * ssaoValue);\n"
++    "    sumWeight += weight;\n"
++    "}\n"
++    "void XeGTAO_Output( uint2 pixCoord, RWTexture2D<uint> outputTexture, AOTermType outputValue, const uniform bool finalApply )\n"
++    "{\n"
++    "#ifdef XE_GTAO_COMPUTE_BENT_NORMALS\n"
++    "    lpfloat     visibility = outputValue.w * ((finalApply)?((lpfloat)XE_GTAO_OCCLUSION_TERM_SCALE):(1));\n"
++    "    lpfloat3    bentNormal = normalize(outputValue.xyz);\n"
++    "    outputTexture[pixCoord.xy] = XeGTAO_EncodeVisibilityBentNormal( visibility, bentNormal );\n"
++    "#else\n"
++    "    outputValue *=  (finalApply)?((lpfloat)XE_GTAO_OCCLUSION_TERM_SCALE):(1);\n"
++    "    outputTexture[pixCoord.xy] = uint(outputValue * 255.0 + 0.5);\n"
++    "#endif\n"
++    "}\n"
++    "void XeGTAO_DecodeGatherPartial( const uint4 packedValue, out AOTermType outDecoded[4] )\n"
++    "{\n"
++    "    for( int i = 0; i < 4; i++ )\n"
++    "#ifdef XE_GTAO_COMPUTE_BENT_NORMALS\n"
++    "        XeGTAO_DecodeVisibilityBentNormal( packedValue[i], outDecoded[i].w, outDecoded[i].xyz );\n"
++    "#else\n"
++    "        outDecoded[i] = lpfloat(packedValue[i]) / lpfloat(255.0);\n"
++    "#endif\n"
++    "}\n"
++    "void XeGTAO_Denoise( const uint2 pixCoordBase, const GTAOConstants consts, Texture2D<uint> sourceAOTerm, Texture2D<lpfloat> sourceEdges, SamplerState texSampler, RWTexture2D<uint> outputTexture, const uniform bool finalApply )\n"
++    "{\n"
++    "    const lpfloat blurAmount = (finalApply)?((lpfloat)consts.DenoiseBlurBeta):((lpfloat)consts.DenoiseBlurBeta/(lpfloat)5.0);\n"
++    "    const lpfloat diagWeight = 0.85 * 0.5;\n"
++    "    AOTermType aoTerm[2];   // pixel pixCoordBase and pixel pixCoordBase + int2( 1, 0 )\n"
++    "    lpfloat4 edgesC_LRTB[2];\n"
++    "    lpfloat weightTL[2];\n"
++    "    lpfloat weightTR[2];\n"
++    "    lpfloat weightBL[2];\n"
++    "    lpfloat weightBR[2];\n"
++    "    // gather edge and visibility quads, used later\n"
++    "    const float2 gatherCenter = float2( pixCoordBase.x, pixCoordBase.y ) * consts.ViewportPixelSize;\n"
++    "    lpfloat4 edgesQ0        = sourceEdges.GatherRed( texSampler, gatherCenter, int2( 0, 0 ) );\n"
++    "    lpfloat4 edgesQ1        = sourceEdges.GatherRed( texSampler, gatherCenter, int2( 2, 0 ) );\n"
++    "    lpfloat4 edgesQ2        = sourceEdges.GatherRed( texSampler, gatherCenter, int2( 1, 2 ) );\n"
++    "    AOTermType visQ0[4];    XeGTAO_DecodeGatherPartial( sourceAOTerm.GatherRed( texSampler, gatherCenter, int2( 0, 0 ) ), visQ0 );\n"
++    "    AOTermType visQ1[4];    XeGTAO_DecodeGatherPartial( sourceAOTerm.GatherRed( texSampler, gatherCenter, int2( 2, 0 ) ), visQ1 );\n"
++    "    AOTermType visQ2[4];    XeGTAO_DecodeGatherPartial( sourceAOTerm.GatherRed( texSampler, gatherCenter, int2( 0, 2 ) ), visQ2 );\n"
++    "    AOTermType visQ3[4];    XeGTAO_DecodeGatherPartial( sourceAOTerm.GatherRed( texSampler, gatherCenter, int2( 2, 2 ) ), visQ3 );\n"
++    "    for( int side = 0; side < 2; side++ )\n"
++    "    {\n"
++    "        const int2 pixCoord = int2( pixCoordBase.x + side, pixCoordBase.y );\n"
++    "        lpfloat4 edgesL_LRTB  = XeGTAO_UnpackEdges( (side==0)?(edgesQ0.x):(edgesQ0.y) );\n"
++    "        lpfloat4 edgesT_LRTB  = XeGTAO_UnpackEdges( (side==0)?(edgesQ0.z):(edgesQ1.w) );\n"
++    "        lpfloat4 edgesR_LRTB  = XeGTAO_UnpackEdges( (side==0)?(edgesQ1.x):(edgesQ1.y) );\n"
++    "        lpfloat4 edgesB_LRTB  = XeGTAO_UnpackEdges( (side==0)?(edgesQ2.w):(edgesQ2.z) );\n"
++    "        edgesC_LRTB[side]     = XeGTAO_UnpackEdges( (side==0)?(edgesQ0.y):(edgesQ1.x) );\n"
++    "        // Edges aren't perfectly symmetrical: edge detection algorithm does not guarantee that a left edge on the right pixel will match the right edge on the left pixel (although\n"
++    "        // they will match in majority of cases). This line further enforces the symmetricity, creating a slightly sharper blur. Works real nice with TAA.\n"
++    "        edgesC_LRTB[side] *= lpfloat4( edgesL_LRTB.y, edgesR_LRTB.x, edgesT_LRTB.w, edgesB_LRTB.z );\n"
++    "#if 1   // this allows some small amount of AO leaking from neighbours if there are 3 or 4 edges; this reduces both spatial and temporal aliasing\n"
++    "        const lpfloat leak_threshold = 2.5; const lpfloat leak_strength = 0.5;\n"
++    "        lpfloat edginess = (saturate(4.0 - leak_threshold - dot( edgesC_LRTB[side], 1.0.xxxx )) / (4-leak_threshold)) * leak_strength;\n"
++    "        edgesC_LRTB[side] = saturate( edgesC_LRTB[side] + edginess );\n"
++    "#endif\n"
++    "#ifdef XE_GTAO_SHOW_EDGES\n"
++    "        g_outputDbgImage[pixCoord] = 1.0 - lpfloat4( edgesC_LRTB[side].x, edgesC_LRTB[side].y * 0.5 + edgesC_LRTB[side].w * 0.5, edgesC_LRTB[side].z, 1.0 );\n"
++    "        //g_outputDbgImage[pixCoord] = 1 - float4( edgesC_LRTB[side].z, edgesC_LRTB[side].w , 1, 0 );\n"
++    "        //g_outputDbgImage[pixCoord] = edginess.xxxx;\n"
++    "#endif\n"
++    "        // for diagonals; used by first and second pass\n"
++    "        weightTL[side] = diagWeight * (edgesC_LRTB[side].x * edgesL_LRTB.z + edgesC_LRTB[side].z * edgesT_LRTB.x);\n"
++    "        weightTR[side] = diagWeight * (edgesC_LRTB[side].z * edgesT_LRTB.y + edgesC_LRTB[side].y * edgesR_LRTB.z);\n"
++    "        weightBL[side] = diagWeight * (edgesC_LRTB[side].w * edgesB_LRTB.x + edgesC_LRTB[side].x * edgesL_LRTB.w);\n"
++    "        weightBR[side] = diagWeight * (edgesC_LRTB[side].y * edgesR_LRTB.w + edgesC_LRTB[side].w * edgesB_LRTB.y);\n"
++    "        // first pass\n"
++    "        AOTermType ssaoValue     = (side==0)?(visQ0[1]):(visQ1[0]);\n"
++    "        AOTermType ssaoValueL    = (side==0)?(visQ0[0]):(visQ0[1]);\n"
++    "        AOTermType ssaoValueT    = (side==0)?(visQ0[2]):(visQ1[3]);\n"
++    "        AOTermType ssaoValueR    = (side==0)?(visQ1[0]):(visQ1[1]);\n"
++    "        AOTermType ssaoValueB    = (side==0)?(visQ2[2]):(visQ3[3]);\n"
++    "        AOTermType ssaoValueTL   = (side==0)?(visQ0[3]):(visQ0[2]);\n"
++    "        AOTermType ssaoValueBR   = (side==0)?(visQ3[3]):(visQ3[2]);\n"
++    "        AOTermType ssaoValueTR   = (side==0)?(visQ1[3]):(visQ1[2]);\n"
++    "        AOTermType ssaoValueBL   = (side==0)?(visQ2[3]):(visQ2[2]);\n"
++    "        lpfloat sumWeight = blurAmount;\n"
++    "        AOTermType sum = ssaoValue * sumWeight;\n"
++    "        XeGTAO_AddSample( ssaoValueL, edgesC_LRTB[side].x, sum, sumWeight );\n"
++    "        XeGTAO_AddSample( ssaoValueR, edgesC_LRTB[side].y, sum, sumWeight );\n"
++    "        XeGTAO_AddSample( ssaoValueT, edgesC_LRTB[side].z, sum, sumWeight );\n"
++    "        XeGTAO_AddSample( ssaoValueB, edgesC_LRTB[side].w, sum, sumWeight );\n"
++    "        XeGTAO_AddSample( ssaoValueTL, weightTL[side], sum, sumWeight );\n"
++    "        XeGTAO_AddSample( ssaoValueTR, weightTR[side], sum, sumWeight );\n"
++    "        XeGTAO_AddSample( ssaoValueBL, weightBL[side], sum, sumWeight );\n"
++    "        XeGTAO_AddSample( ssaoValueBR, weightBR[side], sum, sumWeight );\n"
++    "        aoTerm[side] = sum / sumWeight;\n"
++    "        XeGTAO_Output( pixCoord, outputTexture, aoTerm[side], finalApply );\n"
++    "#ifdef XE_GTAO_SHOW_BENT_NORMALS\n"
++    "        if( finalApply )\n"
++    "        {\n"
++    "            g_outputDbgImage[pixCoord] = float4( DisplayNormalSRGB( aoTerm[side].xyz /** aoTerm[side].www*/ ), 1 );\n"
++    "        }\n"
++    "#endif\n"
++    "    }\n"
++    "}\n"
++    "// Generic viewspace normal generate pass\n"
++    "float3 XeGTAO_ComputeViewspaceNormal( const uint2 pixCoord, const GTAOConstants consts, Texture2D<float> sourceNDCDepth, SamplerState depthSampler )\n"
++    "{\n"
++    "    float2 normalizedScreenPos = (pixCoord + 0.5.xx) * consts.ViewportPixelSize;\n"
++    "    float4 valuesUL   = sourceNDCDepth.GatherRed( depthSampler, float2( pixCoord * consts.ViewportPixelSize )               );\n"
++    "    float4 valuesBR   = sourceNDCDepth.GatherRed( depthSampler, float2( pixCoord * consts.ViewportPixelSize ), int2( 1, 1 ) );\n"
++    "    // viewspace Z at the center\n"
++    "    float viewspaceZ  = XeGTAO_ScreenSpaceToViewSpaceDepth( valuesUL.y, consts ); //sourceViewspaceDepth.SampleLevel( depthSampler, normalizedScreenPos, 0 ).x;\n"
++    "    // viewspace Zs left top right bottom\n"
++    "    const float pixLZ = XeGTAO_ScreenSpaceToViewSpaceDepth( valuesUL.x, consts );\n"
++    "    const float pixTZ = XeGTAO_ScreenSpaceToViewSpaceDepth( valuesUL.z, consts );\n"
++    "    const float pixRZ = XeGTAO_ScreenSpaceToViewSpaceDepth( valuesBR.z, consts );\n"
++    "    const float pixBZ = XeGTAO_ScreenSpaceToViewSpaceDepth( valuesBR.x, consts );\n"
++    "    lpfloat4 edgesLRTB  = XeGTAO_CalculateEdges( (lpfloat)viewspaceZ, (lpfloat)pixLZ, (lpfloat)pixRZ, (lpfloat)pixTZ, (lpfloat)pixBZ );\n"
++    "    float3 CENTER   = XeGTAO_ComputeViewspacePosition( normalizedScreenPos, viewspaceZ, consts );\n"
++    "    float3 LEFT     = XeGTAO_ComputeViewspacePosition( normalizedScreenPos + float2(-1,  0) * consts.ViewportPixelSize, pixLZ, consts );\n"
++    "    float3 RIGHT    = XeGTAO_ComputeViewspacePosition( normalizedScreenPos + float2( 1,  0) * consts.ViewportPixelSize, pixRZ, consts );\n"
++    "    float3 TOP      = XeGTAO_ComputeViewspacePosition( normalizedScreenPos + float2( 0, -1) * consts.ViewportPixelSize, pixTZ, consts );\n"
++    "    float3 BOTTOM   = XeGTAO_ComputeViewspacePosition( normalizedScreenPos + float2( 0,  1) * consts.ViewportPixelSize, pixBZ, consts );\n"
++    "    return XeGTAO_CalculateNormal( edgesLRTB, CENTER, LEFT, RIGHT, TOP, BOTTOM );\n"
++    "}\n";
++
++#endif

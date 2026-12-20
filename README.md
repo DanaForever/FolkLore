@@ -359,11 +359,11 @@ ones `run.ps1` uses).
 - **Game**: your disc dump and, for a 1.10 build, the installed 1.10 update,
   each checked the way the game checks them; where saves and installed data
   go; optional firmware fonts.
-- **Saves**: your save slots, each with the picture of the area it was saved
-  in, the character and place, both characters' chapters, the play time and
-  when it was saved. Choose the slot the game plays, start a **New slot**,
-  **Import...** saves (from RPCS3 too), **Duplicate**, **Export...** or
-  **Delete...** one;
+- **Saves**: your saves, each with the picture of the area it was saved in,
+  the character and place, both characters' chapters, the play time and when
+  it was saved. The game shows them itself whenever it loads or saves; here
+  you **Import...** saves (from RPCS3 too), **Duplicate**, **Export...** or
+  **Delete...** one, or have the game use a single slot instead;
   see [*Save slots*](#save-slots).
 - **DLC**: the packs installed, **Add DLC from RPCS3...** and **Add licences
   (.rap)...**, and any pack still missing its licence.
@@ -397,25 +397,39 @@ dump (and the 1.10 update for a 1.10 build) on the Game page, press Play.
 ### Save slots
 
 Folklore keeps each save in its own folder (`BCUS98147-SAVEDATA-0000`,
-`-0001`, ...; `BCES00050-...` for the European release). On a PS3 the game
-shows them in a list and you pick one; the port has no such list, so it used
-to load and overwrite the first. Now the **Saves** page of the launcher picks
-the slot before the game starts, and the game loads and saves only that one
-(`save_slot` in `folklore_settings.ini`). An empty slot starts a new game,
-which then saves into it. The in-game engine menu shows the slot in use.
+`-0001`, ...; `BCES00050-...` for the European release), its slot. Whenever
+the game loads or saves it shows them in a list, as it does on a PS3, the
+newest first: the picture of the area, the character and place, both
+characters' chapters, the play time, when it was saved and how large it is.
 
-- **New slot**: the next free number; press Play for a new game in it.
+- **Up** and **down** (D-pad or left stick; the arrow keys) go through the
+  list, **L1** and **R1** (Page Up and Page Down) five at a time.
+- **Cross** (Enter) picks one. You are asked before anything is loaded, saved
+  or overwritten. **New data**, at the top when saving, keeps the saves there
+  are and makes another one.
+- **Triangle** (Delete) deletes one, after asking: it is moved to
+  `deleted_saves\`, from where the launcher's Import brings it back.
+- **Circle** (Esc) goes back without loading or saving.
+
+The launcher's **Saves** page has the same saves, and buttons for the one
+selected there:
+
 - **Import...**: one save folder, a folder of them (an export, or RPCS3's
   `dev_hdd0\home\00000001\savedata`), or RPCS3's own folder. Each save gets
   the next free slot; one already in a slot is skipped. A save made with the
   other release is marked, as it may not load.
 - **Duplicate slot N**: copies the slot into the next free one, to try
-  something without risking the original or keep a point to go back to. The
-  game keeps using the original until you press **Use** on the copy.
+  something without risking the original or keep a point to go back to.
 - **Export slot N...**: copies the slot to a folder you choose, as a PS3
   save folder: it can go straight into RPCS3's `savedata` folder.
 - **Delete slot N...** (press Confirm): moves the slot to `deleted_saves\`,
   from where Import brings it back.
+
+Without *Choose the save in the game*, at the top of that page (`save_list`
+in `folklore_settings.ini`), there is no list: the game loads and saves only
+the slot marked **In use** there (`save_slot`), without asking. **Use** on
+another one changes that; **New slot** takes the next free number, and an
+empty slot starts a new game, which then saves into it.
 
 The saves live in `gamedata\dev_hdd0\home\00000001\savedata` in the data
 folder (the project folder, or the one set on the Game page).

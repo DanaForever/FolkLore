@@ -1025,11 +1025,14 @@ namespace
             ImGui::PopTextWrapPos();
             ImGui::EndGroup();
             ImGui::SameLine(ImGui::GetWindowWidth() - useWidth - padding);
+            /* With the list in the game a slot is only picked for the buttons
+             * above; without it the game plays it. */
+            const bool gameChooses = engineSettings().saveList;
             if (inUse)
             {
-                ImGui::TextColored(kGood, "In use");
+                ImGui::TextColored(kGood, "%s", gameChooses ? "Selected" : "In use");
             }
-            else if (ImGui::Button("Use", ImVec2(useWidth, 0.0f)))
+            else if (ImGui::Button(gameChooses ? "Select" : "Use", ImVec2(useWidth, 0.0f)))
             {
                 chosen = true;
             }
@@ -1085,22 +1088,34 @@ namespace
             report = saveWork.report;
         }
 
-        sectionHeading("Save slots");
-        note("The game loads and saves only the slot chosen here: choose one, then press Play. An empty slot starts "
-             "a new game. Changing slot takes effect the next time the game starts.");
+        sectionHeading("Saves");
+        changed |= ImGui::Checkbox("Choose the save in the game, from a list like a PS3's", &settings.saveList);
+        if (settings.saveList)
+        {
+            note("The game shows all of these whenever it loads or saves, the newest first: pick one there, or save "
+                 "as new data. Here you can bring saves in, copy them, take them along or delete them.");
+        }
+        else
+        {
+            note("The game loads and saves only the slot chosen here: choose one, then press Play. An empty slot "
+                 "starts a new game. Changing slot takes effect the next time the game starts.");
+        }
         bool selectedHasSave = false;
         for (const SaveSlot& slot : saveSlots)
         {
             selectedHasSave = selectedHasSave || slot.number == settings.saveSlot;
         }
         ImGui::BeginDisabled(running);
-        if (ImGui::Button("New slot"))
+        if (!settings.saveList)
         {
-            settings.saveSlot = engineSaveSlotNextFree();
-            deleteConfirmSlot = -1;
-            changed = true;
+            if (ImGui::Button("New slot"))
+            {
+                settings.saveSlot = engineSaveSlotNextFree();
+                deleteConfirmSlot = -1;
+                changed = true;
+            }
+            ImGui::SameLine();
         }
-        ImGui::SameLine();
         if (ImGui::Button("Import..."))
         {
             deleteConfirmSlot = -1;
@@ -1168,7 +1183,7 @@ namespace
             ImGui::TextWrapped("%s", report.c_str());
         }
         ImGui::Spacing();
-        if (!selectedHasSave)
+        if (!selectedHasSave && !settings.saveList)
         {
             /* The chosen slot is empty (New slot, or its save was deleted):
              * first, so it is seen. */
