@@ -21,6 +21,9 @@
 namespace
 {
     EngineSettings settingsInstance;
+    /* EngineSettings::Dlss in the settings file. */
+    const char* const kDlssNames[6] = {"off", "dlaa", "quality", "balanced", "performance", "ultra_performance"};
+    const char* const kLimiterNames[3] = {"built_in", "reflex", "reflex2"};
     bool settingsLoaded = false;
 
     /* Folklore's main loops measure the frame in 10 us units since the mark
@@ -192,6 +195,32 @@ void engineSettingsLoad()
         {
             settingsInstance.sceneScreenWidth = parseBool(value);
         }
+        else if (std::strcmp(key, "dlss") == 0)
+        {
+            settingsInstance.dlss = EngineSettings::Dlss::Off;
+            for (int mode = 0; mode < 6; mode++)
+            {
+                if (std::strcmp(value, kDlssNames[mode]) == 0)
+                {
+                    settingsInstance.dlss = (EngineSettings::Dlss)mode;
+                }
+            }
+        }
+        else if (std::strcmp(key, "frame_generation") == 0)
+        {
+            settingsInstance.frameGeneration = parseBool(value);
+        }
+        else if (std::strcmp(key, "frame_limiter") == 0)
+        {
+            settingsInstance.frameLimiter = EngineSettings::FrameLimiter::BuiltIn;
+            for (int limiter = 0; limiter < 3; limiter++)
+            {
+                if (std::strcmp(value, kLimiterNames[limiter]) == 0)
+                {
+                    settingsInstance.frameLimiter = (EngineSettings::FrameLimiter)limiter;
+                }
+            }
+        }
         else if (std::strcmp(key, "anti_aliasing") == 0)
         {
             if (std::strcmp(value, "fxaa") == 0)
@@ -340,10 +369,29 @@ void engineSettingsLoad()
             {
                 settingsInstance.ambientOcclusion = EngineSettings::AmbientOcclusion::Strong;
             }
+            else if (std::strcmp(value, "xegtao") == 0)
+            {
+                settingsInstance.ambientOcclusion = EngineSettings::AmbientOcclusion::XeGtao;
+            }
+            else if (std::strcmp(value, "raytraced") == 0)
+            {
+                settingsInstance.ambientOcclusion = EngineSettings::AmbientOcclusion::RayTraced;
+            }
             else
             {
                 settingsInstance.ambientOcclusion = EngineSettings::AmbientOcclusion::Subtle;
             }
+        }
+        else if (std::strcmp(key, "ray_tracing") == 0)
+        {
+            settingsInstance.rayTracing = std::strcmp(value, "gi") == 0 ? EngineSettings::RayTracing::GlobalIllumination
+                                          : std::strcmp(value, "gi_shadows") == 0
+                                              ? EngineSettings::RayTracing::GlobalIlluminationShadows
+                                              : EngineSettings::RayTracing::Off;
+        }
+        else if (std::strcmp(key, "ray_reconstruction") == 0)
+        {
+            settingsInstance.rayReconstruction = parseBool(value);
         }
         else if (std::strcmp(key, "depth_of_field") == 0)
         {
@@ -436,6 +484,10 @@ void engineSettingsLoad()
         {
             settingsInstance.physicsFrameStep = parseBool(value);
         }
+        else if (std::strcmp(key, "twilight_mc_recovery") == 0)
+        {
+            settingsInstance.twilightMcRecovery = parseBool(value);
+        }
         else if (std::strcmp(key, "skip_logos") == 0)
         {
             /* off / start / always; 0 and 1 from the first version. */
@@ -509,6 +561,12 @@ void engineSettingsSave()
     std::fprintf(file, "render_scale = %d\n", current.renderScale);
     std::fprintf(file, "# 2x and 3x: the 3D scene at the screen's width, not twice it (faster; next start)\n");
     std::fprintf(file, "scene_screen_width = %d\n", current.sceneScreenWidth ? 1 : 0);
+    std::fprintf(file, "# NVIDIA RTX cards: off, dlaa, quality, balanced, performance or ultra_performance (next start)\n");
+    std::fprintf(file, "dlss = %s\n", kDlssNames[(int)current.dlss]);
+    std::fprintf(file, "# NVIDIA RTX 40 and 50 cards, with dlss on: a made picture between every two frames (60 fps seen as 120)\n");
+    std::fprintf(file, "frame_generation = %d\n", current.frameGeneration ? 1 : 0);
+    std::fprintf(file, "# built_in, reflex (NVIDIA; always with frame_generation) or reflex2 (with frame warp; needs dlss)\n");
+    std::fprintf(file, "frame_limiter = %s\n", kLimiterNames[(int)current.frameLimiter]);
     std::fprintf(file, "# off, fxaa or smaa\n");
     std::fprintf(file, "anti_aliasing = %s\n",
                  current.antiAliasing == AntiAliasing::Fxaa   ? "fxaa"
@@ -560,12 +618,23 @@ void engineSettingsSave()
     std::fprintf(file, "soft_foliage = %d\n", current.softCutouts ? 1 : 0);
     std::fprintf(file, "# water reflections (drawn smaller than the screen by the game) at the render resolution\n");
     std::fprintf(file, "full_res_effects = %d\n", current.fullResEffects ? 1 : 0);
-    std::fprintf(file, "# off, subtle or strong (next start)\n");
+    std::fprintf(file, "# off, subtle, strong (without DLSS: next start), xegtao (Intel's) or raytraced (RTX cards)\n");
     std::fprintf(file, "ambient_occlusion = %s\n",
                  current.ambientOcclusion == EngineSettings::AmbientOcclusion::Off      ? "off"
                  : current.ambientOcclusion == EngineSettings::AmbientOcclusion::Strong ? "strong"
-                                                                                        : "subtle");
+                 : current.ambientOcclusion == EngineSettings::AmbientOcclusion::XeGtao ? "xegtao"
+                 : current.ambientOcclusion == EngineSettings::AmbientOcclusion::RayTraced ? "raytraced"
+                                                                                           : "subtle");
+    std::fprintf(file, "# NVIDIA RTX cards: off, gi (light off the surroundings by rays) or gi_shadows (and the sun's shadows); next start\n");
+    std::fprintf(file, "ray_tracing = %s\n",
+                 current.rayTracing == EngineSettings::RayTracing::GlobalIllumination          ? "gi"
+                 : current.rayTracing == EngineSettings::RayTracing::GlobalIlluminationShadows ? "gi_shadows"
+                                                                                               : "off");
+    std::fprintf(file, "# DLSS Ray Reconstruction: rays from every pixel for that light, with DLSS on (dlss = quality goes well with it)\n");
+    std::fprintf(file, "ray_reconstruction = %d\n", current.rayReconstruction ? 1 : 0);
     std::fprintf(file, "physics_frame_step = %d\n", current.physicsFrameStep ? 1 : 0);
+    std::fprintf(file, "# cheat, North American 1.00 only: Ellen's Cloak of Twilight shortens MC recovery like the Cloak of the Midnight Sun\n");
+    std::fprintf(file, "twilight_mc_recovery = %d\n", current.twilightMcRecovery ? 1 : 0);
     std::fprintf(file, "# auto (the Windows speaker setup), stereo, 5.1 or 7.1 (next start)\n");
     const char* audioOutputText = current.audioOutput == EngineSettings::AudioOutput::Stereo       ? "stereo"
                                   : current.audioOutput == EngineSettings::AudioOutput::Surround51 ? "5.1"
@@ -623,7 +692,13 @@ extern "C"
     void rsx_live_draw_set_repeat_draws(int enabled);
     void rsx_live_draw_set_soft_cutouts(int enabled);
     void rsx_live_draw_set_scene_screen_width(int enabled);
+    void rsx_live_draw_set_dlss(int mode);
+    void rsx_live_draw_set_frame_generation(int enabled, uint32_t framesPerSecond);
+    void rsx_live_draw_set_frame_limiter(int limiter);
     void rsx_live_draw_set_full_res_effects(int enabled);
+    void rsx_live_draw_set_rtgi(int level);
+    void rsx_live_draw_set_rtao(int enabled);
+    void rsx_live_draw_set_reconstruction(int enabled);
     void rsx_live_draw_set_sharpening(uint32_t percent);
     void rsx_live_draw_set_hdr(int enabled, uint32_t peakNits, uint32_t paperWhiteNits, uint32_t highlightPercent);
     void rsx_live_draw_set_texture_pack(const char* folder);
@@ -673,11 +748,20 @@ void engineSettingsApplyGraphics()
     }
     rsx_live_draw_set_render_scale((uint32_t)current.renderScale);
     rsx_live_draw_set_scene_screen_width(current.sceneScreenWidth ? 1 : 0);
+    rsx_live_draw_set_dlss((int)current.dlss);
+    rsx_live_draw_set_frame_generation(current.frameGeneration ? 1 : 0,
+                                       current.frameRateCap == FrameRateCap::Original ? 30u
+                                       : current.frameRateCap == FrameRateCap::Sixty  ? 60u
+                                                                                      : 0u);
+    rsx_live_draw_set_frame_limiter((int)current.frameLimiter);
     rsx_live_draw_set_post_aa((int)current.antiAliasing);
     rsx_live_draw_set_async_shaders(current.backgroundShaders ? 1 : 0);
     rsx_live_draw_set_repeat_draws(current.repeatDraws ? 1 : 0);
     rsx_live_draw_set_soft_cutouts(current.softCutouts ? 1 : 0);
     rsx_live_draw_set_full_res_effects(current.fullResEffects ? 1 : 0);
+    rsx_live_draw_set_rtgi((int)current.rayTracing);
+    rsx_live_draw_set_rtao(current.ambientOcclusion == EngineSettings::AmbientOcclusion::RayTraced ? 1 : 0);
+    rsx_live_draw_set_reconstruction(current.rayReconstruction ? 1 : 0);
     rsx_live_draw_set_anisotropy((uint32_t)current.anisotropy);
     static const int kTextureLodBias[3] = {0, -50, -100};
     rsx_live_draw_set_texture_lod_bias(kTextureLodBias[(int)current.textureDetail]);
@@ -689,6 +773,7 @@ void engineSettingsApplyGraphics()
                           (uint32_t)current.hdrHighlights);
     engineDepthOfFieldApply();
     engineBloomApply();
+    engineCameraApply();
     engineIdSoulsApply();
     rsx_live_draw_set_aspect(engineSettingsAspectValue(current.aspectRatio));
     rsx_null_backend_set_fullscreen(current.fullscreen ? 1 : 0);
@@ -820,6 +905,12 @@ extern "C" int folklore_system_language(void)
  * rather than once per 59.94 Hz vblank, except while a movie plays. */
 extern "C" void cellGcm_set_flip_per_present(int enabled);
 
+/* Whether the renderer's own limiter holds the frames back: NVIDIA Reflex
+ * (rsx_live_draw_set_frame_limiter, and always with frame generation). It waits
+ * at the same place, between two frames, and knows when the display wants one. */
+extern "C" int rsx_live_draw_frame_paced(void);
+extern "C" void rsx_live_draw_note_limiter(void);
+
 extern "C" int folklore_limiter_target(int originalTarget)
 {
     /* The first frame end: the renderer is up, so widen the game's
@@ -836,6 +927,11 @@ extern "C" int folklore_limiter_target(int originalTarget)
     }
     const FrameRateCap frameRateCap = engineSettings().frameRateCap;
     cellGcm_set_flip_per_present(frameRateCap == FrameRateCap::Unlimited ? 1 : 0);
+    rsx_live_draw_note_limiter();
+    if (originalTarget == kOriginalThirtyTarget && rsx_live_draw_frame_paced())
+    {
+        return 0;
+    }
     switch (frameRateCap)
     {
     case FrameRateCap::Sixty:

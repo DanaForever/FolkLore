@@ -19,6 +19,15 @@
  * instead of the 2x2 one, so the 640x480 grid does not show. The game's
  * threshold, colours and blend are kept. Hashes as in engine_dof.cpp (the
  * renderer's normalised FNV-1a of the translated shader).
+ *
+ * With HDR output the two blurs are replaced as well. The game's takes eight
+ * samples four texels apart and stops: the outermost still weighs 0.66 of the
+ * middle one, so what it makes of a small light is a flat rectangle with hard
+ * edges. On the PS3 a light was clipped at 1.0 before the blur, and the
+ * rectangle was too faint to see; a street lamp of 3.6 draws it plainly
+ * (capture-20261219-145406, frames 2441-2444). The replacement is a whole
+ * Gaussian of the same strength and spread, worked out from the game's own
+ * weights and offsets, round on the screen.
  */
 #include "engine_settings.h"
 
@@ -30,6 +39,8 @@ namespace
 {
     constexpr uint64_t kBrightPassHash = 0xD5315C03A3656365ull;
     constexpr uint64_t kCompositeHash = 0x5619049F34E0928Full;
+    /* fragmentGaussianFilterHe / Wi: one program for both directions. */
+    constexpr uint64_t kBlurHash = 0x827B1006A0AC7E8Dull;
 
     const char* const kBrightPass = R"HLSL(
 struct PSInput {
@@ -129,6 +140,56 @@ float4 main(PSInput input) : SV_TARGET {
     return filtered * saturate(input.col0);
 }
 )HLSL";
+
+    const char* const kBlur = R"HLSL(
+struct PSInput {
+    float4 position : SV_POSITION; float4 col0 : COLOR0; float4 col1 : COLOR1;
+    float4 fog : FOG;
+    float4 tc0:TEXCOORD0; float4 tc1:TEXCOORD1; float4 tc2:TEXCOORD2; float4 tc3:TEXCOORD3;
+    float4 tc4:TEXCOORD4; float4 tc5:TEXCOORD5; float4 tc6:TEXCOORD6; float4 tc7:TEXCOORD7;
+};
+Texture2D    rsx_tex[16] : register(t0);
+SamplerState rsx_samp[16] : register(s0);
+cbuffer PSConstants : register(b1) {
+    float4 fp_constants[8];
+    float4 fp_alpha;
+};
+// The game: four samples at tc0-tc3 on one side, the same plus an offset
+// (constants 0, 1, 3, 5) on the other, weighted in pairs by constants 4, 2, 6
+// and 7 from the middle out. The weights add up to 1, the pairs to 2.
+float4 main(PSInput input) : SV_TARGET {
+    uint width, height;
+    rsx_tex[0].GetDimensions(width, height);
+    const float2 size = float2(max(width, 1u), max(height, 1u));
+    const float2 across = fp_constants[0].xy;
+    const float2 axis = abs(across.x) > abs(across.y) ? float2(1.0, 0.0) : float2(0.0, 1.0);
+    const float2 centre = 0.5 * (input.tc0.xy + input.tc3.xy + across);
+    const float4 weights = float4(fp_constants[4].x, fp_constants[2].x, fp_constants[6].x, fp_constants[7].x);
+    const float4 distances = float4(dot(input.tc0.xy - centre, axis * size), dot(input.tc1.xy - centre, axis * size),
+                                    dot(input.tc2.xy - centre, axis * size), dot(input.tc3.xy - centre, axis * size));
+    const float total = max(dot(weights, 1.0), 1e-6);
+    const float variance = dot(weights, distances * distances) / total;
+    // How much wider than high a texel of this 4:3 buffer is on a 16:9 screen.
+    const float texelShape = (16.0 / 9.0) * size.y / size.x;
+    const float sigma = sqrt(max(axis.x > 0.5 ? variance / texelShape : variance * texelShape, 0.25));
+    const float falloff = 0.5 / (sigma * sigma);
+    const int reach = min((int)ceil(3.2 * sigma), 48);
+    const float2 texel = axis / size;
+    float4 sum = rsx_tex[0].SampleLevel(rsx_samp[0], centre, 0);
+    float weightSum = 1.0;
+    // Texels in pairs, each pair read with one bilinear sample.
+    [loop] for (int near = 1; near <= reach; near += 2) {
+        const float nearWeight = exp(-falloff * (float)(near * near));
+        const float farWeight = exp(-falloff * (float)((near + 1) * (near + 1)));
+        const float pairWeight = nearWeight + farWeight;
+        const float2 offset = texel * ((float)near + farWeight / pairWeight);
+        sum += pairWeight * (rsx_tex[0].SampleLevel(rsx_samp[0], centre + offset, 0) +
+                             rsx_tex[0].SampleLevel(rsx_samp[0], centre - offset, 0));
+        weightSum += 2.0 * pairWeight;
+    }
+    return sum * (2.0 * total / weightSum);
+}
+)HLSL";
 }
 
 void engineBloomApply()
@@ -136,4 +197,5 @@ void engineBloomApply()
     const bool smooth = engineSettings().bloom == EngineSettings::Bloom::Smooth;
     rsx_live_draw_set_ps_replacement(kBrightPassHash, smooth ? kBrightPass : nullptr);
     rsx_live_draw_set_ps_replacement(kCompositeHash, smooth ? kComposite : nullptr);
+    rsx_live_draw_set_ps_replacement(kBlurHash, smooth && engineSettings().hdr ? kBlur : nullptr);
 }

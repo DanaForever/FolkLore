@@ -76,6 +76,40 @@ struct EngineSettings
      * the graphics card's work for the scene (ld_surface_halved). Next
      * start. */
     bool sceneScreenWidth = false;
+    /* NVIDIA DLSS (rsx_live_draw_set_dlss): the 3D scene is drawn smaller
+     * than the render resolution -- or at its size, DLAA -- and rebuilt at it
+     * from several frames, antialiased; the HUD stays at full resolution. It
+     * replaces antiAliasing and sceneScreenWidth, except on the comic pages,
+     * which are drawn without it. Needs an RTX card and a
+     * build made with the DLSS SDK (setup.ps1 -DlssSdk). Next start. */
+    enum class Dlss
+    {
+        Off,
+        Dlaa,
+        Quality,
+        Balanced,
+        Performance,
+        UltraPerformance,
+    };
+    Dlss dlss = Dlss::Off;
+    /* NVIDIA DLSS frame generation (rsx_live_draw_set_frame_generation): a
+     * picture made between every two of the game's frames, so that 60 fps is
+     * seen as 120 on a 120 Hz display. NVIDIA Reflex is the frame limiter
+     * then. Needs DLSS above on, and an RTX 40 or 50 card. Applies at once. */
+    bool frameGeneration = false;
+    /* What holds the game at frameRateCap (rsx_live_draw_set_frame_limiter):
+     * its own limiter, unless frame generation has Reflex do it; NVIDIA Reflex
+     * always, which has the game wait before it reads the controller instead of
+     * letting finished frames wait for the display; or that, and every finished
+     * picture is turned to where the camera is when it is seen, as Reflex 2
+     * does (needs DLSS above on; engine_camera.cpp). Applies at once. */
+    enum class FrameLimiter
+    {
+        BuiltIn,
+        Reflex,
+        ReflexWarp,
+    };
+    FrameLimiter frameLimiter = FrameLimiter::BuiltIn;
     AntiAliasing antiAliasing = AntiAliasing::Smaa;
     bool backgroundShaders = true;
     /* Repeat draws: an object drawn again with only its position changed
@@ -90,8 +124,10 @@ struct EngineSettings
     /* HDR output, for an HDR display with Windows' HDR on: the picture at
      * paper white (nits), the 3D scene's highlights stretched towards the
      * peak (nits) by hdrHighlights % of the way; the HUD and menus stay at
-     * paper white. The game draws in 8-bit, so this expands its finished
-     * picture rather than unlocking a hidden one. 0 = automatic: the peak
+     * paper white. On at the start, the game's 8-bit surfaces are FP16 and
+     * its own values above white are tone mapped (hdrHighlights unused);
+     * turned on while it runs, its finished 8-bit picture is expanded until
+     * the next start. 0 = automatic: the peak
      * the display reports, and Windows' SDR content brightness (what SDR
      * games are shown at, so the picture matches HDR off). Applies at once. */
     bool hdr = false;
@@ -158,15 +194,40 @@ struct EngineSettings
     };
     IdSouls idSouls = IdSouls::Smooth;
     /* Ambient occlusion: soft shading where surfaces meet, worked out from
-     * the depth buffer in the depth of field pass (engine_dof.cpp). Applies
-     * at the next start. */
+     * the depth buffer (engine_dof.cpp). Subtle and Strong are made in the
+     * depth of field pass, or with DLSS right before it, and without DLSS
+     * apply at the next start. XeGTAO is Intel's (rsx_live_draw_set_gtao),
+     * applied before smoke and glows are drawn, and at once. RayTraced is the
+     * same with rays through the scene for its first half
+     * (rsx_live_draw_set_rtao; RTX cards): at once while rayTracing below is
+     * on, else at the next start, and XeGTAO until then. */
     enum class AmbientOcclusion
     {
         Off,
         Subtle,
         Strong,
+        XeGtao,
+        RayTraced,
     };
     AmbientOcclusion ambientOcclusion = AmbientOcclusion::Subtle;
+    /* Light by rays (NVIDIA RTXGI, for RTX cards; rsx_live_draw_rt.h in
+     * ps3recomp). GlobalIllumination: the light that gets to a place from the
+     * sky and off the surfaces around it, in place of the game's one ambient
+     * colour. GlobalIlluminationShadows: the shadows of the sun or the moon
+     * as well, which the game has only for people. Turning it on takes the
+     * next start; once it runs, all three change at once. */
+    enum class RayTracing
+    {
+        Off,
+        GlobalIllumination,
+        GlobalIlluminationShadows,
+    };
+    RayTracing rayTracing = RayTracing::Off;
+    /* DLSS Ray Reconstruction (rsx_live_draw_set_reconstruction): with the ray
+     * traced light and DLSS on, every pixel sends rays of its own and DLSS takes
+     * out the noise, in place of the light the probes have for a whole area.
+     * Applies at once. */
+    bool rayReconstruction = false;
     /* Shadows: the characters' stencil shadows with the game's hard edges,
      * or with soft ones (the shadow's mask blurred, 0.5 or 1 screen pixel
      * per tap; patches/0064). Applies at once. */
@@ -190,6 +251,10 @@ struct EngineSettings
      * 1/30 s (see folklore_physics_plan_steps). Keeps the cloth and hair
      * stable above 30 fps; at 30 fps it steps the same as the original. */
     bool physicsFrameStep = true;
+    /* A cheat: the Cloak of Twilight gives MC back as fast as the Cloak of
+     * the Midnight Sun (engine_cheats.cpp). Applies at once; nothing of it
+     * goes into a save. */
+    bool twilightMcRecovery = false;
     /* Audio output: the game mixes for 7.1 (an 8-channel cellAudio port).
      *   Automatic  the Windows default device's speaker setup: 7.1, 5.1 or
      *              stereo;
@@ -274,6 +339,7 @@ void engineSettingsApplyGraphics();
 void engineDepthOfFieldApply();
 /* engine_bloom.cpp: the same for the bloom. */
 void engineBloomApply();
+void engineCameraApply();            /* engine_camera.cpp: tells the renderer where the camera goes next */
 /* engine_ids.cpp: the same for the Ids' souls. */
 void engineIdSoulsApply();
 /* The texture pack folder the setting points at (textures\replace next to

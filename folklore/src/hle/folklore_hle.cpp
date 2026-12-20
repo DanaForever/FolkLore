@@ -15,6 +15,7 @@
  */
 #include "ppu_recomp.h"
 #include "engine_region.h"
+#include "engine_cheats.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +23,7 @@
 #include <ctime>
 
 extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*));
+extern "C" int32_t cellSysutilCheckCallback(void);
 extern "C" int32_t cellSysutilQueueGuestCallback(uint32_t opd, uint64_t arg0, uint64_t arg1);
 extern "C" int32_t cellRtcFormatRfc3339(char* dateTimeOut, const void* tick, int32_t timeZoneMinutes);
 extern "C" int32_t cellPadSetSensorMode(uint32_t portNumber, uint32_t mode);
@@ -369,6 +371,21 @@ namespace
         returnValue(context, dotCount == 3 ? address : 0xFFFFFFFFu);
     }
 
+    /* The runtime's own handler, and then the engine menu's cheats. The game
+     * calls this on its main thread every frame, but its loading, logo, fade
+     * and network threads call it too; the cheats use the game's functions
+     * and data, so they run on the main thread only. */
+    void hleSysutilCheckCallback(ppu_context* context)
+    {
+        constexpr uint64_t kMainThread = 1;     /* ppu_thread_register_main */
+        const int32_t result = cellSysutilCheckCallback();
+        if (context->thread_id == kMainThread)
+        {
+            engineCheatsRunOnMainThread();
+        }
+        returnValue(context, (uint32_t)result);
+    }
+
     struct HandlerEntry
     {
         uint32_t nid;
@@ -380,6 +397,7 @@ namespace
         { 0xBE5BE3BAu, "cellPadSetSensorMode",               hlePadSetSensorMode },
         { 0x78200559u, "cellPadInfoSensorMode",              hlePadInfoSensorMode },
         { 0x40E895D3u, "cellSysutilGetSystemParamInt",       hleGetSystemParamInt },
+        { 0x189A74DAu, "cellSysutilCheckCallback",           hleSysutilCheckCallback },
         { 0x3E22CB4Bu, "cellMsgDialogOpenErrorCode",         hleMsgDialogOpenErrorCode },
         { 0x918288FBu, "cellStorageDataImport",              hleStorageDataTransfer },
         { 0xABC3CD2Cu, "cellStorageDataExport",              hleStorageDataTransfer },

@@ -1963,6 +1963,745 @@ What 0006 fixes in ps3recomp to make that run:
     presumably silent; on a 7.1 output the surround pair plays from the
     side speakers (Windows' SL/SR), as a 5.1 source on a 7.1 PS3 setup
     would. Shipped as v0.65.
+140. Real HDR (patches/0115). None of the game's 1,802 fragment programs
+    limits the colour it returns and none tone maps; the 8-bit targets are
+    the clamp. With HDR output on at the start, colour surfaces of 640x480
+    and up (not the 2048x2048 shadow map) are R16G16B16A16_FLOAT
+    (ld_surface_host_format), and the present pass and SMAA's result stay
+    unclamped. The tone mapper is RenoDX's PsychoV (psychotm_test35, all
+    defaults but peak_value = peak / paper white; folklore/tools/
+    make_psychov_data.py packs it). It runs in place on the scene, before
+    the game's first UI draw (ld_hdr_before_draw: the first draw over a
+    finished scene that reads no render target), and the UI blends over the
+    result; paper white is the only brightness scale. The stage follows
+    copies, because a message that pauses the game draws a stored picture
+    and the UI into the 2560x720 buffer and copies that to the screen. A
+    picture with no scene (title, movies) is mapped whole at the end. The
+    engine overlay draws into its own 8-bit layer. ld_float_output wraps each game
+    shader to keep alpha in 0-1 and colour at or above 0, which the 8-bit
+    target used to do (materials return alpha up to 2, the bright pass goes
+    negative). LD_HDR_FLOAT=0 goes back to the expanded 8-bit picture;
+    LD_FRAME_DUMP also writes the back buffer (.out.ppm), and dumps of float
+    surfaces log an [hdr-range] line. Seen on Windows (1156-nit display,
+    render scale 1): title screen glows reach 5x white (encoded), the
+    character select's lamp 4.3x with 3.6 % of the screen above white; no
+    non-finite pixels; before the tone map the picture below white matches
+    the 8-bit run. With PsychoV the UI's pixels are unchanged and the lamp
+    reaches the peak; seen up to the first steps on the Cliff of Sidhe, not
+    in combat. Full-screen additive white fades become very bright.
+    Gamma: the game works in encoded values throughout. It never turns on the
+    RSX's sRGB write (SHADER_PACKER) or a texture's sRGB read (0 of 1.8
+    million draws in Doolin, and none in the opening and the comic pages;
+    this renderer does neither). Everything here decodes with 2.2, as a
+    television or an SDR monitor does. That is what RenoDX's gamma correction
+    comes to (sRGB decode, sRGB encode, 2.2 decode: the same to 1e-9 from
+    black to 5x white); dumped frames leave the HDR pass within 0.0014 nits
+    of it on average. With HDR off in the game and on in Windows, Windows
+    shows the SDR picture with the sRGB curve, so its shadows are lighter.
+    Found on the way, not HDR: with no save, "Load Game" on the title loops
+    on a black screen, since the save question is always answered yes.
+141. Boxed glow around lamps with HDR. The bloom's blur is two passes of 8
+    taps at +-2, 6, 10 and 14 texels with nearly even weights
+    (.293/.276/.240/.192): a flat square, hidden while 8-bit colour clamped
+    it at white and plain once the lamp goes far above. With the smooth
+    bloom and HDR both on, engine_bloom.cpp replaces the blur (kBlurHash)
+    with a whole round Gaussian of the same energy and width, made from the
+    game's own constants. Diagnostics added for it: LD_DUMP_RAW=1 (texels of
+    every dumped surface as they are), LD_DRAW_CONSTS=<file> (each captured
+    draw's transform and fragment constants), and stick positions in
+    PAD_FILE ("mask polls lx ly rx ry").
+142. DLSS (patches/0116; rsx_live_draw_dlss.h, rsx_dlss.cpp). The game's
+    frame leaves one good place for it: the 3D scene and its ~1,500 effects
+    go into 2560x720 buffers, one draw (the depth of field) resolves them to
+    the screen buffer, and bloom and UI come after. With DLSS on, those
+    buffers and their depth are made at DLSS's render size, 3D draws into
+    them are jittered (flat ones are not: told by the vertex program,
+    rsx_vp_analyze_position, or an orthographic matrix in its constants), and
+    before the resolve DLSS makes the render-scale picture, which the
+    resolve then reads. The game has no motion vectors: draws that write
+    depth are found again in the frame before by their geometry, the
+    camera's movement is the one most of them agree on (depth gives every
+    still pixel's motion), and what moved on its own is drawn once more by
+    its own vertex program run with both frames' constants. Outside at
+    Doolin that is 138 draws remembered, 11 drawn again, 0.25 ms of CPU.
+    Checked by warping one frame onto the next with the camera turning and
+    Ellen running (LD_DLSS_DUMP): still things 38.6 dB (26.0 without
+    motion), Ellen 33.7 dB (22.4 with the camera's motion only). The depth
+    of field no longer averages two taps in focus (that softened the picture
+    by two pixels), the ambient occlusion is applied before DLSS so that its
+    grain is smoothed out, and the depth the resolve reads is gathered over
+    frames like the colour. A camera cut starts DLSS's history over.
+    Not every frame fits. The comic pages draw up to four scenes a frame,
+    finish each inside the scene buffers and blend them into the page; the
+    page-turn at the start of a scene blends a stored picture with the live
+    one. How a frame is put together is followed as it is drawn, and after
+    two that do not send one whole picture to the screen everything is drawn
+    as without DLSS, into twins of the scene buffers of their usual size,
+    until three in a row do again ("[dlss] frame N: ..." in the log). Frames
+    with no 3D (menus, a message that pauses the game) are drawn into the
+    same buffers by the game and use those twins as well. The card clips to
+    the smallest buffer bound even with the depth test off, so anything that
+    is not at DLSS's size gets a full-size version of a scene-sized zeta
+    (LD_ZETA_FULL): the paused picture was cut off at first, and the 640x480
+    bloom buffers would have been at render scale 1. Needs NVIDIA's SDK
+    (setup.ps1 -DlssSdk) and is a stub without it. LD_DLSS=<0-5> overrides
+    the mode; LD_DLSS_JITTER=0, LD_DLSS_OBJECTS=0, LD_DLSS_LOD=<bias>,
+    LD_DLSS_PLAIN=1 (everything set up, but drawn as without) and
+    LD_DLSS_VIEW=1/2 (motion as colour) are for looking into it. On an RTX
+    5090 at 4K it is about picture quality: the card's load is the same with
+    Quality as without (both hold 60 fps), places that change by more than
+    4/255 between still frames go from 0.93 % to 0.31 % in the house.
+    Seen: Doolin, the cliff and beach, the first comic scene, dialogue, the
+    menu; at 1x, 2x and 3x, 16:9 and 21:9, HDR on and off, all modes. Not
+    yet: combat, and menu pages with 3D models in them (those should fall
+    back to drawing without DLSS).
+143. DLSS frame generation (patches/0117; rsx_live_draw_framegen.h,
+    rsx_reflex.cpp, rsx_frame_pace.h; engine setting frame_generation, off by
+    default). DLSS-G is called through NGX, without Streamline, so showing the
+    pictures is the port's own work. It gets what entry 142 made for DLSS (the
+    depth, every pixel's motion) and the camera's clip-to-previous-clip
+    matrix; its view matrices, planes and jitter make no difference and are
+    left out. It takes a picture as a display does (gamma, or BT.2020 and PQ;
+    scRGB is refused), so the scene is encoded for it, and only what it
+    changed is added back to the scene: what stands still stays as it was to
+    the last bit. The picture is made from the scene right before the game's
+    first UI draw (the place entry 140 tone maps it), and every UI draw after
+    that is repeated into it (ld_fg_draw_again), so text and gauges are not
+    smeared. A UI draw that uses the depth or stencil buffer cannot be drawn
+    twice: that frame is shown alone, as are screens without a 3D scene, comic
+    pages, frames after a cut and ones whose shaders are still being built.
+    Finished frames go into textures, and a thread with a high priority queue
+    of its own copies them to the screen, the made one first. Both are
+    presented at once with a sync interval, so the display spaces them and no
+    timer does; a frame without a made one gets the interval of both. The
+    frame limiter is NVIDIA Reflex, reached through nvapi64.dll: it waits
+    where the game's limiter did, before the controller is read. Its interval
+    is kept in step with the display by rsx_frame_pace.h, which looks at how
+    long pictures wait for their refresh (DXGI_FRAME_STATISTICS) and learns
+    how early they have to come. The refresh rate itself is asked of Windows:
+    worked out from those statistics it came out up to 4 % low while the PC
+    was busy. Telling Reflex about the second queue
+    (NvAPI_D3D12_NotifyOutOfBandCommandQueue) turned its low latency mode off
+    (driver 621.47), so it is not told.
+    The pace follows from the display (ld_fg_hold_for): 60 fps on 120 Hz, 72
+    on 144, 82 on 165, 50 on 100 or 200; at the 30 fps setting 30 on 60, 120
+    or 240 Hz. Where two pictures a frame do not fit (60 fps on 60 Hz) it
+    turns itself off until they do, and the menu says "Waiting". The title,
+    the menus and the loading screens have no limiter in the game
+    (folklore_limiter_target is not asked there): they run at the pace of the
+    60 fps setting with the 30 fps one too, or as they come where that does
+    not fit. Movies set their own pace. Reflex's limit is lifted for whatever
+    comes at its own, because without its wait at a frame's start the driver
+    would hold it in Present instead.
+    Found while reviewing this, but older: DXGI answered Alt+Enter as well as
+    the window did. With the window borderless already, that put the swap chain
+    into a full-screen mode of DXGI's own, the next Present failed
+    (0x887A0001, run-20261219-142854) and the picture froze. It is kept out
+    now (MakeWindowAssociation), with frame generation on or off.
+    Measured in the street in Doolin, 3840x2160, DLAA, HDR, 120 Hz, RTX 5090,
+    on a hidden desktop: 60.0 fps shown as 120.0, none of 1,212 refreshes
+    repeated; from the controller being read to the frame on the screen 45 ms
+    (33 without, at 60 fps); 224 W instead of 161 W; 1.3 GB more video memory.
+    Walking, a made picture is 44.1 dB from its two neighbours moved half way
+    to each other along the motion, a plain blend of them 33.3 dB; with the
+    other DLSS modes, 1x to 3x, 21:9, 32:9, HDR and SDR it is 43-46 dB.
+    Unlimited without frame generation reaches 120 fps at that spot and 91-99
+    in the busiest part of the street (the CPU's limit); with it, on 120 Hz,
+    Unlimited is 60 shown as 120 as well.
+    The log has the status line whenever it changes, every ten seconds a
+    [framegen] line (pictures a second, refreshes that repeated one, how long
+    they waited) and a [delay] line (controller to screen, also without frame
+    generation). LD_FRAMEGEN=0/1 overrides the setting,
+    LD_FRAMEGEN_TOGGLE=<frames> switches it on and off, LD_FRAMEGEN_HZ=<n>
+    pretends another display, LD_FRAMEGEN_DUMP=<dir> keeps pictures at full
+    speed, and LD_FRAME_DUMP also writes the made one (.made.ppm).
+    Seen with it on: the game's opening from the player select to Ellen's
+    room, with the comic pages (their speech bubbles are drawn with a depth
+    test, but these pages have no made pictures), and Doolin's streets. Not
+    yet: combat (the enemies' gauges), menu pages with 3D models, and a
+    display the window has to itself (direct flip).
+144. XeGTAO (patches/0118; rsx_live_draw_ao.h, Intel's shader in
+    rsx_xegtao_data.h, made by tools/make_xegtao_data.py; the fourth choice of
+    the engine setting ambient_occlusion). The older occlusion (entry 81)
+    works on the finished scene, so it also darkens the smoke and glows in
+    front of a corner: a lit window got dark bars. XeGTAO is applied in the
+    middle of the scene instead. Every scene the game draws (recorded at ten
+    places, comic pages included) goes: a clear; the depth of the place; its
+    colour; grass, leaves and fences; people, furniture and other things that
+    move, blended and alpha tested but solid; the shadow volumes; the shadows'
+    tint or the copy to the second buffer; smoke and glows. The occlusion goes
+    in at the first draw after all that writes depth (ld_ao_before_draw). If
+    something solid came later, the log would say so ("is drawn ... after the
+    occlusion"). In some halls it does: entry 148.
+    Grass and leaves are flat cards cut out with alpha to coverage, and
+    nothing else uses that. Taken for solid they became dark boards with
+    straight lower edges, so the depth is saved before the first of them and
+    put together again without them afterwards (one copy of the depth buffer
+    each time the game changes between cards and the rest, twice a scene as a
+    rule). Where a card is seen the picture is left alone.
+    XeGTAO needs real distances: field of view and near plane come from the
+    matrix in the vertex constants, as most draws of the scene have it (near
+    1, far about 66,667; 25 to 50 degrees). The world is about ten units to
+    the metre (the bicycle outside Ellen's house has wheels 7.4 across). The
+    radius is 7 units (Intel's default is half a metre; at 9 the dark house
+    lost another 4 % of its light). The game mixes its haze into the same
+    colours, from 150-220 units on and fully by 850-1000, so the occlusion
+    goes out between 200 and 1200: without that the far cliffs and even the
+    sky dome, 3100-4100 units away, showed dark lines along their polygons.
+    With DLSS one blur and noise that changes every frame, which DLSS settles
+    (standing still, the picture changes no more from frame to frame than
+    without it); without DLSS two blurs and noise that stands still. High
+    quality (3 directions, 3 steps).
+    Measured as entry 143, 60 fps: 38 % of the card and 195 W, against 36 %
+    and 189 W with Strong and 31 % and 155 W with Off; on a comic page, which
+    draws up to four scenes a frame, 33-39 % against 26 % and 21-24 %. 170 MB
+    of textures; the delay is the same, and so is the pace of frame
+    generation. The debug layer and GPU-based validation have nothing to say
+    about it.
+    The title's resolve is told when the scene it reads is occluded already
+    (surface_t.occluded, LD_SCENE_OCCLUDED) and adds none of its own, so the
+    setting can change while the game runs. In play the game clears only the
+    depth between scenes, so that mark is taken back when a scene begins.
+    LD_AO=0/1 overrides the setting; LD_AO_RADIUS, LD_AO_POWER, LD_AO_QUALITY
+    (0-3) and LD_AO_DENOISE (blurs) are for trying things out, and LD_AO_VIEW=1
+    shows the occlusion alone. Not seen yet: combat, the other realms, and
+    menu pages with 3D models.
+
+145. Cheats in the engine menu (engine_cheats.cpp; North American 1.00 only,
+    the other releases' addresses have not been looked up): release all Karma
+    of the Folks held, and give Ellen her later cloaks.
+    The save is the block at 0x100D1A14 (0x76800 bytes, at 0x2484 in
+    SAVEDATA.BIN). Character records are 0x600 bytes from character 700 on,
+    with 128 words for Keats (+0x200) and 128 for Ellen (+0x400): word 0x82
+    is the Karma still locked, 0x83 the Karma released (bits 1-5), 0x84-0x88
+    the progress of each, 0x89 how many were absorbed. Items are one word
+    each, Keats's at +0x75800 and Ellen's at +0x75D00; the cloaks are items
+    121-127. Character 403 is Keats and 450 Ellen (names in LMonP.bi5).
+    LMonP.bi5 has the Karma tables: at record + 4 + the word at record + 8,
+    five entries of 16 bytes for Keats, then five for Ellen. Byte 0: locked by
+    (0 nothing, 1 another Karma, whose number is byte 1, 2 an item, 3 the PSP
+    link), byte 3: condition (1 defeat, 2 absorb, 3 give an item, 0 no
+    such Karma), then the id and the count, byte 8: the ability, byte 9: how
+    much.
+    Every condition ends in func_0008BF44, so the cheat calls that, from
+    cellSysutilCheckCallback. The game's main thread calls that every frame,
+    but its loading, logo, fade and network threads do too, so the cheats run
+    for PPU thread 1 only. Folks are looked for from 800 to 999, as the game
+    does: with the downloadable packs there are 910, 911 and 930-934. A game
+    is being played while the map at 0x102F9918 is not 0; on the title screen
+    it is, though with the packs Keats holds Folk 910 there already. On
+    loading, the game applies the released bits to freshly loaded data
+    (func_0008C7A8), so nothing adds up. A portal offers the cloaks when the
+    count of one of 122-127 is above 0 (func_00166488).
+    Tested on a copy of a save with three Folks: 3 of 11 Karma became 11 of
+    11, the game's Karma page has every line ticked, its Items page shows all
+    cloaks, and both are there after saving and loading. Changing the cloak at
+    a portal: entry 147. Not tried: a fight with the new abilities.
+    FOLKLORE_CHEATS_TEST=1 does it all by itself once a game is loaded.
+
+146. Frames lost in fights, and G-SYNC (patches/0119). In the first session
+    with fights and frame generation (run-20261220-003941, the Faery Realm,
+    maps 211 and 501), 93 of 113 ten-second readings had frames shown without
+    a made picture, in fights 25-50 % of them: the display went back and forth
+    between 60 and 120 pictures a second. Four causes, none of which shows in
+    Doolin:
+    - The trails. In the Netherworld the creatures leave trails of light. The
+      game keeps them in a scene buffer of their own (0x3440000): it is laid
+      over the scene by its alpha, faded and blurred with flat draws, and only
+      after the scene has gone to the screen (and the bloom) are the creatures
+      drawn into it, for the next frame. Flat first and then 3D was taken for
+      "a menu with 3D in it", so DLSS and with it frame generation went off for
+      as long as there were trails, which also built every pipeline and the
+      soft shadows' masks anew. What is drawn after the scene has gone to the
+      screen does not count any more (ld_dlss_follow_draw).
+    - Black instead of the scene. With DLSS a scene buffer has two surfaces,
+      and the copy from one to the other (ld_dlss_take_twin) wrote 1 for the
+      alpha. The trails' buffer then covered everything: for the two frames
+      until DLSS went off, and for as long as the trails lasted once it stayed
+      on (17 of 93 pictures of a fight; 0 of 98 since, and 0 of 331 without
+      DLSS). The copy keeps all four channels (LD_PRESENT_COPY).
+    - Pipelines. A draw whose pipeline was not built yet was left out, and a
+      frame that lacks a draw is not shown (holdFrame). With the shaders in the
+      disk cache a pipeline is there after 0.1 ms, 1.4 ms at most of 105, so
+      nearly all of those frames were lost for nothing, each a stutter: 53 in
+      70 seconds of fights. Up to 4 ms a frame are waited now (ld_pso_wait).
+      Shaders that have to be compiled still take as long as they take.
+    - UI that writes depth or stencil (seen while a soul was being pulled in).
+      It could not be drawn a second time into the made picture. That picture
+      has a depth buffer of its own for it now, copied right before the first
+      such draw; after that both stay the same by themselves
+      (ld_fg_before_draw, zdepth_t.again).
+    The [framegen] line says why frames were alone: "no 3D" (menus, loading),
+    "page" (comic pages, menus with 3D), "own pace" (movies), "no depth",
+    "cut", "unfinished" (draws left out), "UI with depth", "overwritten".
+    G-SYNC. It engages for the borderless window with Present(1, 0) and no
+    tearing flag, as long as the window is in front (NvAPI_D3D_GetSleepStatus
+    says so, rsx_reflex_look). The fixed pace of entry 143 is wrong then: at
+    120 pictures a second the display is at its highest rate, where pictures
+    queue as without G-SYNC. So a timer spaces them (ld_fg_show_free), each
+    for 1/3600 s more than a refresh, which is the limit NVIDIA's low latency
+    mode keeps: 116 a second on 120 Hz, 138 on 144, 225 on 240. As the driver
+    does not know about the made pictures, Reflex is given the frames' limit,
+    58. The game times everything by the clock, so it runs at the right speed
+    at 58; movies keep their 59.94. When the window is not in front, the
+    display is back at its fixed rate and so is the pace (116 pictures on 120
+    refreshes would repeat one 4 times a second).
+    Frames are not finished quite evenly, so each goes up one step after the
+    last and not as soon as it is there (rsx_free_next): a late one moves the
+    rest back, and they catch up at less than half a millisecond a frame. The
+    step is the middle one of the last nine frame times; an average let one
+    long frame slow down the next fifteen.
+    Measured with an RTX 5090 at 3840x2160, 120 Hz, G-SYNC, DLAA, HDR and
+    XeGTAO, fighting in the Faery Realm: 58.0 frames a second shown as 116.2,
+    2 of 1,174 frames without a made picture. The display refreshed once for
+    every picture (2,647 times for 2,643), 8.69 ms apart on average, 90 % of
+    the time within 1 ms of 8.61. The others are up to 4 ms late: a picture
+    that takes 1-3 ms longer than usual to go up after it was presented holds
+    up the next ones, as no refresh is shorter than 8.33 ms, and they catch up
+    with 0.28 ms each. Presenting the made ones a little later does not help.
+    The delay is about 36 ms from the controller to the screen, against 39-45
+    at 120 Hz without G-SYNC. With G-SYNC DXGI_FRAME_STATISTICS names the wrong
+    picture at times, even ones that went up before they were presented: so the
+    log counts refreshes then, and ld_note_delay steps back to one that can
+    have been there (it was 6 ms too low without that).
+    Ten minutes of fights on a hidden desktop, the two ways of pacing taking
+    turns every 7 seconds: 36,500 frames, 0 to 2 of 600 alone, memory level.
+    To get to a fight without playing there: SAVEDATA.BIN has Keats's record
+    at 0x80 and Ellen's at 0x100, with her place as three floats, the direction
+    at +0x10, the scene at +0x14 (its last three digits are the map; 2100501 is
+    a part of the Faery Realm) and the character at +0x18 (s16). A CRC-32 is at
+    the end of the block (the word at 4 says where), starting from the byte
+    after it. A map's exits (records of type 15 in scr/s<map>) are in pixels
+    of its 1024-pixel minimap, whose place in the world is in 0x102F82BC..C8.
+    LD_FRAMEGEN_VRR=1 paces as with G-SYNC whatever the display, 0 never does.
+
+147. MC recovery for the Cloak of Twilight (a cheat: "The Cloak of Twilight
+    shortens MC recovery" in the engine menu, twilight_mc_recovery in the
+    settings file, off by default; engine_cheats.cpp, North American 1.00
+    only). It is what the Cloak of the Midnight Sun does.
+    func_000F2630 gives MC back, every frame on the maps where Folks can be
+    used, with or without enemies. Keats gets all of it at once when it has
+    not changed for 1.5 s. Ellen gets 1 MC every 1/rate seconds from the
+    moment a Folk's attack is over; there is no wait. The
+    rate is one byte of the record her form has in LMonP.bi5: record + 0x3A8
+    (the word at record + 0xC is 0x380, then + 0x10 + 0x18), 20 for the Cloak
+    of the Midnight Sun and 12 for every other form. That byte is the whole
+    effect, nothing compares the cloak, and nothing else reads it. 100 MC take
+    5.0 s instead of 8.3.
+    So the Midnight Sun's byte is written over the Cloak of Twilight's in the
+    loaded file (forms 481-485 share a record, 486-490 the other). The game
+    reads LMonP.bi5 again, into the same place and without taking its loaded
+    mark back (bit 0 at 0x100331BC, the address at 0x100331C0), each time it
+    comes to the title screen (00157750) and on two other ways of loading
+    (func_00252CF8, func_00260FEC); loading a save from the title does not. So
+    it is looked after every frame, and the header and the records' names are
+    checked before anything is written. A save has nothing of it, and
+    switching it off puts the 12 back. The downloadable packs bring an
+    LMonP.bi5 of their own, which the game prefers to the disc's; Ellen's
+    records in it are the same.
+    Measured on a hidden desktop in the Faery Realm (map 501), the game's own
+    clock, 15 MC used: Sidhe 12.0 a second, Midnight Sun 19.8, Twilight 12.0,
+    with the setting 19.8, switched off again 12.0; at 60 fps 19.9 and 11.9;
+    with the packs and their costume for this cloak 20.4 and 12.0. The cloak
+    was also changed in a portal's menu (its list has the cloaks that are
+    held, and asks) and the game saved there: form 485 in both places of that
+    save, which moved to map 501 gave 19.8.
+    For the next test like this: SAVEDATA.BIN has two places, Keats's at 0x80
+    and Ellen's at 0x100 (byte 2, 0 or 1, says which one counts): x, y, z, 0,
+    the direction, then at +0x14 chapter * 1000 + map as a plain number (a
+    word) and at +0x18 the form (a halfword; also a word at 0x77684 + 0x1C).
+    The CRC-32 at 0x78C84 covers what is before it and starts from the byte
+    after it, sign extended. Ellen can only use Folks on maps 500-998 (and
+    60-83): 2100501 at 860, 30, 280 is open ground. The portals of the Faery
+    Realm are on maps 211, 214 and 215 (event 101 of scr/s2100211).
+148. Ray traced light (patches/0120; rsx_live_draw_rt.h in the renderer,
+    rsx_rtgi.cpp and three shaders for the rays; NVIDIA's RTXGI-DDGI 1.3.7 does
+    the probes, setup.ps1 -RtxgiSdk; the engine setting ray_tracing, off by
+    default). The game lights a place with one ambient colour, two lights from
+    far away (the sun or moon and a weaker one against it) and two small
+    lamps, and nothing stands in their way but people, with stencil shadows.
+    Now the ambient colour is replaced by the light that gets to a place, and
+    at the second level the sun is taken away where something is in its way.
+    RTXGI 2 (the SHaRC and NRC caches) has no light of its own to give, only a
+    cache for a path tracer, and RTXPT is a complete path tracer with a scene
+    format of its own; neither fits a renderer that only sees draw calls. DDGI
+    needs rays and their colours and nothing else.
+    What a ray hits has to have a colour, and the game's textures and shaders
+    are not at hand in a ray. So every solid draw is made once more with a
+    geometry shader that writes the triangles' corners in the world to a
+    buffer and paints each triangle, with the game's own pixel shader, into a
+    cell of 4 x 4 texels (the light that leaves it, how it answers to light,
+    the sun's part). What has stood still for ten scenes keeps its cells from
+    frame to frame, also when the camera looks away.
+    How a surface answers to light is asked of its own shader
+    (ld_rt_read_shader follows the surface's colour from register to
+    register): one more lamp is put in where it adds up its lamps, or to the
+    ambient colour, the shader is run without and with it, and the difference
+    is the answer; run once more with the sun turned away (TEXCOORD3) it gives
+    the sun's part. Of 324 different programs recorded in all realms, Doolin
+    and the menus 226 are lit, and all of those are understood; the others are
+    glows, water, the sky and flat pictures. The grounds outdoors have two
+    layers, and a texture that moves the clouds' shadows over them.
+    The reference is the ambient colour and a fifth of both lights from far
+    away: the curve the game shades with ends at 0.19 and not at 0. A ray that
+    hits nothing brings exactly that, so open country looks as before, and
+    only what is enclosed, or next to something bright, changes.
+    The game adds light up as the display shows it, where a little more is a
+    lot: more than the game's own light comes with a soft shoulder, and what
+    gets darker keeps most of its hue (without the coloured ambient light
+    green leaves turned purple). People have lights of their own, which are
+    not the place's; half of them follows the place.
+    Left alone: rooms with light maps (their light is painted on already; the
+    card has nothing to do there), pictures with people only, in front of a
+    painted page (comics, menus), frames with several cameras, everything
+    beyond 150-250 m (the haze and the clouds are geometry), and what is
+    painted brighter than any ground (0.65-0.85 and more; grounds end at 0.7,
+    most at 0.5): lamps and lit windows, which shine on.
+    The light has to come after everything solid and before what shines or is
+    seen through. As a rule the place is drawn first, then people, then their
+    stencil shadows, and glows last. In the Endless Corridor (map 564) people
+    come first, then a glow, and then the place; in Warcadia (map 522) flames
+    come before the people. So the light waits for the game's own shadows
+    where the last frame had them, and it and XeGTAO wait while fewer than two
+    thirds of the last frame's solid draws are there (ld_scene_order; seven
+    eighths where the last frame's came late, or creatures that come into the
+    picture and leave it would switch both on and off). For XeGTAO this counts
+    without ray traced light too: the walls of the hall on map 564 had none
+    until now.
+    Things that went wrong on the way, for next time:
+    - The game works out the same camera twice, for the world and for people,
+      and the last digits differ. Compared bit by bit they were two cameras,
+      and in fights nearly every frame went without the light. The [rt] log
+      line now counts the scenes that were lit out of all.
+    - Cut-outs (grass, wire) stored as holes or no holes in 4 x 4 texels cast
+      blotches. The cells keep the alpha itself, read with filtering, and a ray
+      loses that much of its light.
+    - RTXGI answers black where all eight probes around a place are out of
+      use; that is "not known", and the next, coarser volume is asked.
+    - A volume that starts over traces all its probes and blends twice, or
+      those that were out of use at the old place stay black for a frame; and
+      again in the next frame, as probes that stood in the ground have been
+      moved out of it by then and know only the dark in there (the second
+      picture was 7 % darker in the Faery Realm).
+    - The first things kept in a place were taken for another place, as none
+      of them had been known before: the probes started over 2 seconds after
+      every arrival (keptBefore).
+    - The word "discard" in a pixel shader's text says that a thing has holes.
+      Anything put into these texts has to keep that true.
+    Shadow rays: one for each pixel, four more where the pixels of a 4 x 4
+    block do not agree, then an average with the neighbours on the same
+    surface; the same picture as 64 rays for each pixel.
+    The probes against 128 rays from every pixel, all the way to the surfaces
+    they hit and the light there, in six places (maps 501, 512, 522, 541, 565
+    and Doolin by day): the same light on average to 0-4 %, half of all
+    pixels within 5 %. What is missing is what is smaller than the probes are
+    apart (1.5 m), which the ambient occlusion is there for (entry 152).
+    Measured at 3840 x 2160 with DLAA, HDR and XeGTAO on an RTX 5090, the
+    card's time for a frame (off / global illumination / and shadows):
+    Doolin's street 4.3-4.6 / 6.6 / 6.6 ms, the Faery Realm 4.8-5.5 / 7.3-7.8
+    / 7.9-8.3, the cliff by day 5.5 / 7.0 / 7.2, a room 3.9 / 4.0 / 4.0. The
+    processor draws 0.3-0.9 ms longer, and 0.7 GB of the card's memory are in
+    use for it. Nine minutes of fights with 60 fps and frame generation: 120
+    pictures a second, 30,901 of 30,902 scenes lit, memory level after the
+    first 20 seconds. Where the shaders are not in the disk cache yet, loading
+    a save holds the picture for 1.4 s instead of 1.1 s.
+    LD_RTGI=0/1/2 overrides the setting, LD_RTGI_VIEW=1-7 shows the parts
+    (rsx_rtgi.h). Places were looked at with saves moved to their maps (entry
+    146 says how); in a story of its own order something may still look
+    different, and the [rt] line says when scenes were left alone and why.
+149. Flicker of the ray traced light (patches/0121). While the camera turned,
+    whole scenes jumped between two brightness levels, in places with every
+    other frame, and people's shadows between two directions. It was found in a
+    recording of the game being played and by reading the renderer's variables
+    from outside at the same time.
+    Where the sun is was asked of the draws: each had one vote (c[12]), counted
+    up and down from the first draw of a scene to the last, and from nothing
+    again in every scene. But the game gives many plants, trees and bushes too,
+    a sun of their own. On map 503 it is at (0.84, 0.47, -0.29) and that of the
+    ground at (-0.08, 0.49, -0.87), and at some places there are 14 draws of one
+    and 14 of the other. When the count ended at nothing there was no sun in
+    that scene: no traced shadows, and the game's own ones back in their place.
+    Elsewhere the plants won, and everything stood in the shadows of their sun
+    (maps 121, 502, 503, 512, 563).
+    Now solid things decide: what is cut out counts a sixteenth, and so does
+    what has fewer triangles than a box (ld_rt_weight); for the sun a draw
+    counts as much as it has triangles. Plants that are lit flat have no say
+    about the sun: their programs do not read where it is, and c[12] is what
+    the draw before them left there. In 63 recorded places the first sun has
+    95 % and more.
+    And the answer stays what it was (ld_rt_choose) until another one has had
+    one and a half times as much for 30 scenes in a row, compared with the most
+    the old one had in the last seconds; or for 180, compared with what the old
+    one has in the same scene; or until nothing has been lit by the old one for
+    60. A scene without votes changes nothing. The first 10 scenes of another
+    place or after a cut of the camera decide at once; frames that are held
+    back because shaders are still being made do not count for that.
+    The ambient colour was voted on by draws in the same way and drifted while
+    the camera turned: on map 503 from 0.64 to 0.47, on map 525, where three
+    colours are equally strong, between 0.66 and 0.91. It has the same memory
+    now. It still counts draws and not triangles: by triangles the one large
+    ground of maps 501 and 504, with twice the ambient colour of everything on
+    it, won every other view, which was worse than before.
+    41 recorded turns of the camera (16,510 scenes) through the renderer's own
+    functions: the sun changed 673 times before and once now, just after the
+    arrival on map 711, where two solid suns are equally strong. Where nothing
+    in the picture is sunlit, people keep the game's own shadows.
+    The [rt] line names the sun and says how often the ambient colour and the
+    sun have changed; in one place both should stay at 0 after the first lines.
+    Looked at and left alone: the fade between the probe volumes follows their
+    whole steps, so that a volume's share of a place can jump by 0.57. While the
+    camera turns that is 0.03 of 255 on average; a fade by the place they follow
+    had no jumps, but larger slow changes. Things that have not been in the
+    picture yet cast no shadow into it on the first turn in a new place.
+150. Less work for the thread that draws (patches/0122). The inFAMOUS 2 port
+    (github.com/SamiEnazi/infamous2-port, MIT) says that it runs up to 30 %
+    faster on ordinary processors, and its engine comes from the same toolkit
+    as this one, so its changes were read, and RPCS3's renderer next to them.
+    Most of what it gained is here already under other names (resident
+    geometry, repeated draws, pipelines made in the background). Two things
+    were not:
+    - Command words. A frame is 1.1-1.4 MB of them, about 300,000 words, and
+      each went through the whole walk by itself: the IO table, a dozen
+      questions about what it might be, the live renderer's dispatcher, and
+      then rsx_process_method, which keeps the state of the older backends that
+      nobody reads while the live renderer draws. gcm_fifo_plain_headers reads
+      a header with all its words and gives them to rsx_dispatch_burst, which
+      knows from a table what each method is; constants and programs go over in
+      one piece. What the walk itself acts on (jumps, calls, flips, semaphores,
+      labels, references, reports, other subchannels, a header across two pages
+      of the IO table) and the clears, which the window takes its colour from,
+      go the old way; rsx_process_method gets references, labels and the
+      clear's values and nothing else then. GCM_FIFO_FAST=0 sends everything
+      the old way, and so does any of the switches that want to see single
+      words.
+      A program that is uploaded again unchanged no longer counts as a new one
+      (vp_generation), so its hash is kept and the draw after it can be a
+      repeated one.
+    - Geometry the cache knows was still copied out of it at every draw
+      (references, remapping, cuts, vertices), although the resident buffer
+      has had the vertices since entry 94 and hardly anything reads the copies.
+      The draw borrows the entry's arrays now (dc_borrow) and gives them back
+      at its end. They are there to be read: what is written into them would
+      be in every later draw of that thing.
+    And one thing of our own: the text files of both shaders were written for
+    every pipeline that is made, in normal play too, so that a render capture
+    could show them. Now a capture writes the texts of what it draws
+    (LD_CAPTURE_HLSL; a pipeline made long ago is translated once more for
+    that), once for each pipeline: the pso_key in draws.csv also covers patched
+    constants, so many keys share one, and hlsl\keys.txt names the one that has
+    the files. Before, most rows of a capture had no text under their key.
+    Normal play writes none, except where no pipeline could be made ([pso-fail]
+    in the log names the files). LD_HLSL_DUMP=<folder> still gets every new one.
+    Measured as the game is played here (3840 x 2160, DLAA, HDR, XeGTAO, ray
+    traced light, frame generation, 60 fps; RTX 5090, Core Ultra 7 265KF), this
+    thread's time for a frame, before and now: Doolin's street (about 1,900
+    draws) 10.4 and 6.6 ms, the Faery Realm (about 790) 8.2 and 4.7, the Old
+    Lighthouse Cape (about 860) 6.7 and 4.3. In the street, walking the command
+    words is 2.5 ms of the difference and geometry 0.9. A new pair of shaders
+    holds it for 0.35 ms instead of 1.3: where 28 came at once, 10 instead of
+    35 ms.
+    Checked: 3,000,000 random headers through rsx_dispatch_method and
+    rsx_dispatch_burst (tests/test_rsx_dispatch_burst.c), and 600 random
+    command streams with everything a ring can hold through the whole walk
+    (tests/test_gcm_fifo_headers.c, which notices twelve deliberate mistakes):
+    no difference. In the game (Doolin, menus, a fight, the hall on map 564)
+    every word went both ways at the same time, and the registers, constants,
+    programs and inline vertices were compared at 2.8 million draws: no
+    difference; and none of 1.3 million borrowed draws wrote into the cache.
+    Places in and out of doors, with the ray traced light on and off, differ
+    from before by no more than two runs of one version do.
+    Read by three others. They found no mistake in what is drawn, and this,
+    which is put right: where the live renderer cannot start, the older backend
+    that takes over got no draws (gcm_fifo_fast asks rsx_live_draw_running);
+    and with inline transfers between the draws the guest was told less often
+    how far the drain is, and would have waited longer for room in the ring
+    (gcm_count_header: every 256 headers of both walks).
+    Not taken over: the ninth texture coordinate. Programs that read TEX8 get
+    zeros here; by their texts these are reflections of some Folks and things
+    on maps 528, 562-565 and 581 (a little on 122-124, 583 and 623). It has
+    not been seen in a picture yet.
+151. The frame limiter in three steps, and a frame warp (patches/0123).
+    frame_limiter = built_in, reflex or reflex2; in the F1 menu and the
+    launcher "Frame limiter". Frame generation has Reflex as before, whatever
+    is chosen.
+    - reflex: NVIDIA Reflex without frame generation. The thread that shows
+      frame generation's pictures also runs with one picture a frame now
+      (g_ld_fg.pictures), on its own queue and swap chain, with the same two
+      ways of keeping step: in whole refreshes of the display, or by a timer
+      with G-SYNC. The game's own limiter lets go then, and Reflex holds the
+      game before it reads the controller. A rate that does not go evenly into
+      the display's becomes the next that does (60 asked: 60 on 60, 120, 180
+      and 240 Hz, 72 on 144, 55 on 165; with G-SYNC just 60). Loops without the
+      game's limiter keep their 60. Where the driver has no Reflex for the card
+      in use the game's limiter stays, and the menu says so.
+    - reflex2: that, and every finished picture is turned to where the camera
+      is by the time it is seen, as NVIDIA's Reflex 2 does with "Frame Warp".
+      A picture is seen some 33 ms after the controller was read for it here
+      (60 frames shown as 116), so a camera that turns at full speed is 2.7
+      degrees behind.
+    The idea came from reflex2warp (github.com/JeanueOW/reflex2warp, MIT),
+    which starts NVIDIA's own runtime for it (nvngx_latewarp.dll, NGX feature
+    15) in other games. That runs here too, with this port's project id, and
+    was tried on recorded turns against the frames that really came next. It
+    moves whole pixels only and leaves the old picture wherever something is
+    uncovered, so everything in front gets a second outline; and NVIDIA does
+    not support it together with frame generation. So the warp is our own
+    (rsx_live_draw_warp.h): four compute passes that carry every pixel by its
+    depth to its new place, the nearest on top, close the cracks, go on with
+    the ground beside them where something was uncovered (mirrored, and softer
+    the farther in), and fetch the colours. How far the picture is off from
+    the next real frame, of 1023: meadow 37-41 without a warp, 10.3-11.2 with
+    NVIDIA's, 7.0-7.6 with ours; Warcadia 78-85, 10.7-12.1, 5.5-6.1; Undersea
+    City 56, 8.3, 4.9. At 3840 x 2160 on an RTX 5090 it takes 0.3 ms for a
+    frame and 0.4 ms for a made picture, and 0.15 ms of the drawing thread.
+    The turn. A camera that only turns on the spot does not do: this one goes
+    round the player, and turned on the spot the picture was as wrong as
+    without. So the pictures are carried round the followed place, and the
+    player stays where they are. NVIDIA takes the newest input right before
+    the picture is shown; here the HUD has to stay out of it and frame
+    generation to fit, so it is done when the 3D scene is complete and before
+    the first HUD draw (ld_fg_make), for the camera that will be there when the
+    picture is seen. That can be worked out, because the game follows the stick
+    slowly. func_00085C1C, every frame (dt: how long the frame BEFORE took; v =
+    128 - the stick's byte, 0 up to 79 either way):
+        rest += dt * -v / 128 * 80 degrees
+        step = 4 * dt * rest;  angle += step;  rest -= step
+    engine_camera.cpp reads the angles, the rest, the stick, the followed place
+    and the matrix at every flip (North American 1.00 only) and the renderer
+    goes on by the same rule: one frame ahead it is 0.026 degrees off on
+    average, two frames 0.034, against 0.54 and 1.07 of not looking ahead. How
+    far ahead is measured (ld_note_delay, the middle one of nine). More than 2
+    degrees a picture is not turned, gently: at full speed the camera in it is
+    8 ms old instead of 33.
+    That dt of the frame before makes the camera lag where a frame comes late
+    and jump in the next one. Both are known when the picture is turned, so
+    that is put right as well: with frames 17 to 29 ms apart the camera was off
+    an even course by 11 of 3840 pixels (the middle one; 43 in 95 of 100), and
+    is by 2 (10).
+    It stands back where the player does not turn the camera (Doolin: the stick
+    turns nothing there), at cuts, on comic pages and in menus, and needs DLSS
+    for the depth; the menu says which. When the game takes the camera away in
+    the middle of a turn, the turn is given back over a quarter of a second.
+    Read by four others before it went in. Two things would have been seen. A
+    made picture was turned as if it were the frame itself, so whatever walks
+    or runs was shown twice in the same place, 60 times a second instead of
+    120; now the frame's depth is carried back to where the made picture has
+    things, and only the player's own turning counts (the steps before and
+    after a made picture are the same to half a pixel, standing, running and
+    running while turning). And where a script locks the controls the game
+    stops its camera with the rest of the turn still in it, so the picture
+    would have stayed turned by up to 2 degrees; the bytes for it are read now
+    (0x101482CF/D0, 0x1014ED4C), and a camera that should have moved and has
+    not counts as stopped whatever the reason. Smaller: the delay was not
+    measured where a picture stays for several refreshes, one long delay moved
+    the turn for a second, a stick held at the edge of its dead zone shook the
+    picture (it counts averaged over 50 ms), and rsx_reflex_start took the
+    driver's functions for a card that can use them.
+    What it does not do: anything but the camera's turn is as late as before.
+    The camera's own slowness, a quarter of a second, and the dead zone of 62 %
+    of the stick's way are the game's and stay. Marks of the HUD that go with
+    something in the scene stay behind it by the turn while the camera moves.
+152. Ambient occlusion by rays (patches/0124; rsx_rtgi_occlude.hlsl,
+    ld_rt_occlude). ambient_occlusion = raytraced; "Ray traced" in the F1 menu
+    and the launcher. It is XeGTAO (entry 144) with another first half: in place
+    of the two passes that look around in the depth, rays go through the
+    triangles the traced light takes in anyway (entry 148), two from every pixel
+    with DLSS and four without. The blur after that is XeGTAO's, and so are the
+    way out with the haze and the cards that are left alone. Where there are no
+    triangles (menus, comic pages, people only) XeGTAO does it all. With
+    ray_tracing = off only the structure is built, which is also what rooms with
+    light maps get now. NVIDIA shows the same pair, RTXGI and occlusion by a ray,
+    in its RTXGI sample; no code is from there.
+    Against the light of many full rays from every pixel, in seven places (see
+    entry 148 for the probes alone), plain occlusion was no better than none:
+    the dark was in the wrong places, behind a white wall as much as behind a
+    black one. So a ray also brings the light of what it meets, from that
+    triangle's cell: 0 to 3 times what the probes have at the pixel. A cell holds
+    what the game drew, in its one ambient colour; that is taken out and the
+    pixel's own light put in, or corners in dark places would get brighter. One
+    more ray from the place it matters most to asks whether the sun gets there.
+    People count as 0.2 of the light around them, because their own lights shine
+    on nothing but them. What is met counts fully up to 6 units away and not at
+    all from 16 on (a metre is ten); in rooms with light maps 1 and 6.
+    Where the sun's shadows are traced the sun's part of a pixel is left alone
+    (rsx_rtgi_frame.own). Lamps have no shadows in this game, so the occlusion
+    stands in for them. The term is 84 where nothing is near, so that it is a
+    whole number after XeGTAO's last blur, and the factor may be up to 1.25: next
+    to a sunlit wall it gets a little brighter. An 8-bit scene takes no more than
+    1 from a shader, so there it is half of it, doubled by the blending.
+    Off by how much from the full rays, as a logarithm (0.1 is about 10 %), on
+    what has something close by in four places where nothing moves: without any
+    0.37, XeGTAO 0.34, rays 0.28. In corners the mean is off by +0.42, 0.00 and
+    +0.03; how well it follows 0, 0.28 and 0.56.
+    Standing still it is as calm as XeGTAO with DLAA (0.1 steps of 255 from
+    frame to frame). At 3840 x 2160 with DLAA on an RTX 5090 the rays take 0.5 to
+    0.8 ms and a frame 0.3 to 0.5 ms longer than with XeGTAO. Switching between
+    both, and the light off, on and with shadows, 20 times in play in eight runs:
+    the debug layer has nothing to say.
+    Known: leaves right behind a wall can send a little of their light through
+    it. Where no sun shines at all triangles further away than 300 units are not
+    in the structure (entry 148), so there is no occlusion there.
+    LD_RTAO=0/1 overrides the setting.
+153. DLSS Ray Reconstruction (patches/0125; ld_dlss_turn and ld_dlss_takes_noise
+    in rsx_live_draw_dlss.h, oneWay in rsx_rtgi_light.hlsl, rsx_rtgi_cells.hlsl).
+    ray_reconstruction = 1; a checkbox under "Ray traced light" in the F1 menu
+    and in the launcher, at once. It needs DLSS, in any mode, and ray_tracing =
+    gi or gi_shadows. It is an NGX feature of its own (nvngx_dlssd.dll, part of
+    the DLSS SDK; Streamline only wraps it) that stands in the place of super
+    resolution and takes out the noise of light by a few rays as it upscales.
+    The renderer starts with super resolution and changes over in a present,
+    with the card idle. Where Ray Reconstruction cannot be made or fails in play,
+    super resolution comes back, the menu says why, and it is tried again once it
+    has been turned off and on.
+    The light. In place of what the probes know (entry 148) every pixel sends one
+    ray for the light from everywhere, as chance has it and as light counts on a
+    surface, and one to some place on the sun. What the first one meets sends
+    back its cell's colour with the probes' light on it and the sun if a ray gets
+    there. That ray has what is close by in it, so XeGTAO and entry 152 are left
+    out; of the light that is neither the sun's nor from everywhere (lamps) it
+    takes as much away as entry 152 does, but nothing of what shines by itself.
+    The right mean. The game adds light up in the numbers of a display, and what
+    gathers the frames adds it up as light: one ray after another through the
+    game's way of doing it came out 1 to 38 % too dark. So a ray goes in by a
+    straight line, through what the probes' light would make of the pixel and
+    what a quarter of it would. The mean of 96 such pictures is within 1 % of 64
+    rays a pixel, with HDR and without. No ray counts for more than 8 times the
+    probes' light, or 16 times in one colour; that costs at most 0.8 % and keeps
+    single bright dots away.
+    As NVIDIA's guide asks, chance is a hash that no two pixels share, and the
+    jitter has 64 places. It goes by the response ((4 x response)^2.2 is what a
+    surface sends back) and the normals of entry 148. Nothing in the game says
+    how rough or glossy anything is: those two are the same everywhere.
+    No noise may be seen. It goes into a scene only when DLSS has made the last
+    frames from pictures like it: not on comic pages, not in menus with 3D in
+    them, not into a second picture in one frame. What the rays have put into each
+    pixel is kept beside it (rsx_rtgi_frame.noise), and whatever reads that scene
+    on another way than through Ray Reconstruction gets it without that
+    (ld_rt_calm): the bloom in every frame, whose threshold would make a glow of
+    noise, and a frame that does not go through DLSS after all. Such a frame keeps
+    a faint pattern. None came up by itself in menus and on comic pages; it was
+    looked at by force.
+    The title's own occlusion (Subtle, Strong) is left out of that light too.
+    The probes' light on every triangle is worked out once in a frame now
+    (rsx_rtgi_cells.hlsl): ten places on the side its corners turn to, in the
+    cell's own texels, and six on its back, in the ones past the long side.
+    Looking the probes up for every ray that meets something was 3.6 of the 6.8
+    ms this light took at 3840 x 2160; this is 0.05 % off from that. The probes'
+    own rays read it too, 0.4 ms less with Ray Reconstruction off as well.
+    The whole frame on an RTX 5090 at 3840 x 2160, without frame generation, in
+    ms, in three places:
+                                    realm       Doolin by night Doolin
+      DLSS Quality                  5.5 to 5.8  5.0 to 6.2      6.1
+      ... with Ray Reconstruction   8.2 to 8.5  8.0 to 9.2      9.4
+      DLAA                          9.3         7.3 to 8.1      8.3 to 8.9
+      ... with Ray Reconstruction   15 to 16    15              15 to 16
+    Checked: 80 changes while playing in four places, with the light turned off
+    and on in between; made to fail at the start and in play; menus, comic pages,
+    a room with light maps, quick turns, four minutes of fights at 120 pictures a
+    second with frame generation: no errors of the debug layer, no more memory.
+    The first picture after a cut is 1.3 steps of 255 off the settled one, with
+    super resolution 0.3.
+    LD_RR=0/1 overrides the setting.
 
 `run.ps1 -Libsre` runs on Sony's libsre instead, for comparison (entry 62). Locally (stand-in
 data), HLE crashes in `sgx-audio-thr` within 25 s; the real libsre runs on to

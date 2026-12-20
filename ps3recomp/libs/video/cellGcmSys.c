@@ -129,6 +129,14 @@ static volatile u32 s_flips_drained = 0;
  * was issued and when the drain reached it. */
 static u64 s_flip_issue_ns[32];
 static u64 s_flip_drain_ns[32];
+/* When the game last read the controller, and what that was when it issued
+ * each flip: how old a frame's input is (rsx_live_draw.c's [delay] line). */
+volatile u64 g_pad_read_ns = 0;
+static u64 s_flip_pad_ns[32];
+u64 cellGcm_flip_pad_ns(u32 flip)
+{
+    return s_flip_pad_ns[flip & 31u];
+}
 volatile u64 g_gcm_perf_flip_drain_lat_ns = 0;   /* issue -> drained, summed */
 volatile u64 g_gcm_perf_flip_show_lat_ns = 0;    /* drained -> shown, summed */
 volatile u32 g_gcm_perf_flips_shown = 0;
@@ -152,6 +160,13 @@ static void gcm_flip_note_drained(u32 flipNumber)
 u32 cellGcm_flip_request_count(void)
 {
     return s_flip_request_count;
+}
+
+/* The number of the last flip the drain has reached: the frame being shown
+ * when the renderer presents. */
+u32 cellGcm_last_flip(void)
+{
+    return s_flips_drained;
 }
 static u32  s_debug_level = CELL_GCM_DEBUG_LEVEL0;
 
@@ -697,8 +712,13 @@ static int gcm_waitflip_only_unsubmitted(int depth)
     return s_fifo_getoff == put;
 }
 
-/* NID: 0xC44D8F34 */
-void cellGcmSetWaitFlip(void)
+/* The renderer's frame limiter, when it has one (NVIDIA Reflex, with frame
+ * generation; rsx_live_draw.h). */
+extern void rsx_live_draw_frame_starts(u32 flip);
+extern void rsx_live_draw_frame_ready(u32 flip);
+extern int rsx_live_draw_flip_paced(u32 flip);
+
+static void gcm_wait_flip(void)
 {
 #ifdef _WIN32
     __declspec(dllimport) void __stdcall Sleep(unsigned long);
@@ -803,6 +823,14 @@ void cellGcmSetWaitFlip(void)
         g_gcm_perf_waitflip_ns += gcm_perf_now_ns() - waitBegin;
     }
     s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
+}
+
+/* NID: 0xC44D8F34. The last thing a frame does: what comes next reads the
+ * controller and belongs to the one after the last flip issued. */
+void cellGcmSetWaitFlip(void)
+{
+    gcm_wait_flip();
+    rsx_live_draw_frame_starts(s_flips_issued + 1u);
 }
 
 /* NID: 0xDF6476BD. The same wait without libgcm's command-buffer space check;
@@ -1000,7 +1028,9 @@ void cellGcm_note_frame_presented(void)
     {
         return;
     }
-    if (s_tick_of_last_retire == s_vblank_ticks && !(s_flip_per_present && cellVdec_open_count() == 0))
+    /* (A limiter of the renderer's keeps its own step with the display.) */
+    if (s_tick_of_last_retire == s_vblank_ticks && !(s_flip_per_present && cellVdec_open_count() == 0) &&
+        !rsx_live_draw_flip_paced(s_flips_shown + 1u))
     {
         return;
     }
@@ -1894,6 +1924,122 @@ static void gcm_note_drained_position(u32 ea)
     }
 }
 
+/* A method header is about to be read, and everything before `ea` has been.
+ * Told now and then during a pass, not only after it: a guest held by the ring
+ * back-pressure (gcm_ring_make_room) waits for the drain to move past the
+ * commands it is about to overwrite, and a pass covers a whole frame. */
+static void gcm_count_header(u32 ea)
+{
+    static u32 untold = 0;
+    if (++untold >= 256u)
+    {
+        gcm_note_drained_position(ea);
+        untold = 0;
+    }
+}
+
+/* Whether plain headers may be read whole (gcm_fifo_plain_headers): the live
+ * renderer runs (where it could not start, an older backend draws from what
+ * rsx_process_method gets), nothing wants to see the words one by one, and
+ * guest memory may be read directly. GCM_FIFO_FAST=0: every word the general
+ * way. */
+static int gcm_fifo_fast(void)
+{
+    static int fast = -1;
+    if (fast < 0)
+    {
+        extern int vm_inline_ok;
+        static const char* const watchers[] = {
+            "TCONST_FIFO", "GCM_SUBCH7", "GCM_OBJDBG", "GCM_SUBCH_GATE", "GCM_VAL_WATCH", "RSX_LIVE_FEED_DBG",
+            /* rsx_process_method's */
+            "RSX_TRACE", "SEQ_DBG", "MVPDBG", "RTT_DUMP", "SURFDBG", "LOAD_DBG", "TCONST_DBG", "TCONST_ALL", "VDATA_DBG",
+            "PS3_MILESTONE_OUT",
+        };
+        const char* wanted = getenv("GCM_FIFO_FAST");
+        const char* verbose = getenv("PS3_VERBOSE");   /* the null backend's lines, from rsx_process_method */
+        fast = !(wanted && *wanted == '0') && vm_inline_ok && rsx_live_draw_enabled() && !rsx_draw_engine_enabled() &&
+               !(verbose && *verbose && *verbose != '0');
+        for (u32 index = 0; index < sizeof(watchers) / sizeof(*watchers); index++)
+        {
+            fast &= getenv(watchers[index]) == NULL;
+        }
+    }
+    return fast && rsx_live_draw_running();
+}
+
+static u32 gcm_fifo_word(const u32* word)
+{
+    const u8* bytes = (const u8*)word;
+    return ((u32)bytes[0] << 24) | ((u32)bytes[1] << 16) | ((u32)bytes[2] << 8) | bytes[3];
+}
+
+/* Reads method headers from s_fifo_getoff on for as long as they are plain
+ * ones, which nearly all of a frame's are: the renderer gets their words, and
+ * nobody else needs them. rsx_process_method used to decode every word once
+ * more, for a state that no one reads while the live renderer draws.
+ * Anything the walk itself acts on ends the run and goes the general way:
+ * jumps, calls, returns, flip words, semaphores, labels, references, reports,
+ * the other subchannels, a header across two pages of the IO table. Clears do
+ * too, because the window takes its colour from them. Returns whether there
+ * was any. (The idea is the inFAMOUS 2 port's, see rsx_dispatch_burst.) */
+static int gcm_fifo_plain_headers(u32 put, int* budget)
+{
+    extern u8* vm_base;
+    u32 at = s_fifo_getoff;
+    const u32 page = at >> 20;
+    const u32 ea = gcm_io2ea(at);
+    if (!ea)
+    {
+        return 0;
+    }
+    const u32 pageEa = ea - (at & 0xFFFFFu);
+    int any = 0;
+    for (;;)
+    {
+        const u32* words = (const u32*)(vm_base + pageEa + (at & 0xFFFFFu));
+        const u32 header = gcm_fifo_word(words);
+        const u32 type = header >> 29;
+        if ((type != 0u && type != 2u) || (header & 3u) || header == 0x00020000u)
+        {
+            break;
+        }
+        const u32 count = (header >> 18) & 0x7FFu;
+        const u32 method = header & 0x1FFCu;
+        if (count)
+        {
+            const u32 last = type == 0u ? method + (count - 1u) * 4u : method;
+            if (((header >> 13) & 7u) || last > 0x1FFCu || ((at + count * 4u) >> 20) != page ||
+                method == 0x64u || method == 0x68u || method == 0x6Cu ||
+                (method <= 0x0050u && last >= 0x0050u) || (method <= 0x01A8u && last >= 0x01A8u) ||
+                (method <= 0x1800u && last >= 0x1800u) || (method <= 0x1D94u && last >= 0x1D6Cu))
+            {
+                break;
+            }
+        }
+        /* As in the general walk. */
+        if (at < put)
+        {
+            s_last_ring_off = at + 4u;
+        }
+        s_tr_off[s_tr_i % GCM_TRACE_N] = at;
+        s_tr_w[s_tr_i % GCM_TRACE_N] = header;
+        s_tr_i++;
+        gcm_count_header(pageEa + (at & 0xFFFFFu));
+        any = 1;
+        if (count)
+        {
+            rsx_live_draw_burst(method, type == 0u, words + 1, count);
+        }
+        at += 4u + count * 4u;
+        s_fifo_getoff = at;
+        if (at == put || (at >> 20) != page || (*budget)-- <= 0)
+        {
+            break;
+        }
+    }
+    return any;
+}
+
 static void gcm_rsx_process_fifo_unlocked(void)
 {
     { static unsigned _n = 0; static unsigned long long _t0 = 0;
@@ -2010,15 +2156,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * short of `put` every tick is the signature of a FIFO that can never
      * catch up, and the reason is the whole diagnosis. */
     const char* why = "caught-up";
+    const int fast = gcm_fifo_fast();
     while (s_fifo_getoff != put && budget-- > 0) {
+        if (fast && gcm_fifo_plain_headers(put, &budget)) continue;
         u32 ea = gcm_io2ea(s_fifo_getoff);
-        /* Publish progress during the pass as well as after it: a guest held
-         * by the ring back-pressure (gcm_ring_make_room) is waiting for the
-         * drain to move past the commands it is about to overwrite, and a
-         * pass covers a whole frame. Everything before `ea` has been read. */
-        if ((budget & 0x7FF) == 0 && ea)
+        if (ea)
         {
-            gcm_note_drained_position(ea);
+            gcm_count_header(ea);
         }
         if (!ea) {
             /* get is sitting on an IO offset with no mapping -- the title
@@ -2432,7 +2576,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 } else if (mfull == 0xE920u || mfull == 0xE924u) {
                     cellGcmSetFlipCommand(vm_read32(dea) & 7u);
                 } else if (subch == 0 || (subch == 1 && !s1_2d)) {
-                    rsx_process_method(&s_state, m, vm_read32(dea));
+                    /* With whole headers it gets only what is still asked of
+                     * it: references, labels and the clear's values. Of the
+                     * draws it would see bits and pieces, and report them. */
+                    if (!fast || m == 0x50u || (m >= 0x1D6Cu && m <= 0x1D94u)) {
+                        rsx_process_method(&s_state, m, vm_read32(dea));
+                    }
                     /* NV406E_SET_REFERENCE: queue the fence value for PACED
                      * publication (gcm_ref_publish below) instead of letting a
                      * later fence in the same batch overwrite it. */
@@ -2858,7 +3007,9 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
     if (!s_display_buffer_set[bufferId])
         return CELL_GCM_ERROR_INVALID_VALUE;
 
+    s_flip_pad_ns[(s_flips_issued + 1u) & 31u] = g_pad_read_ns;
     s_flips_issued++;
+    rsx_live_draw_frame_ready(s_flips_issued);
 
     /* in_fifo: the flip sits in the command stream as a GCM_FLIP_MARKER, and
      * the drain does this half when it reaches it (see the 0xFEAD case). */

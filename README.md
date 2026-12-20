@@ -104,6 +104,13 @@ be turned back to the original.
 
 - **Frame rate**: 60 fps or unlimited (up to your display's refresh rate),
   with physics stepped to match so cloth and hair stay stable.
+- **NVIDIA DLSS** (RTX cards, in builds made with NVIDIA's SDK): DLAA or
+  super resolution for a steadier, finer picture, and **frame generation**
+  (RTX 40 and 50), which shows 60 fps as 120.
+- **Ray traced light** (cards with ray tracing, in builds made with NVIDIA's
+  RTXGI): each place lit by what is around it instead of by one colour
+  everywhere, and real shadows from the sun and the moon. On RTX cards with
+  **DLSS Ray Reconstruction**: rays from every pixel, and finer light for it.
 - **Resolution**: up to 3x the PS3's 1280×720, borderless fullscreen.
 - **Ultrawide**: 21:9, 32:9 or your display's shape, with a wider field of
   view rather than a stretched picture; the map and gauges move out to the
@@ -116,7 +123,8 @@ be turned back to the original.
 - **Sharper textures**: finer texture levels in the distance, plus up to 16x
   anisotropic filtering and optional sharpening.
 - **Ambient occlusion**: soft shading where surfaces meet — corners, under
-  ledges, around characters' feet.
+  ledges, around characters' feet — the port's own, Intel's finer XeGTAO, or
+  by rays through the scene on cards with ray tracing.
 - **Soft shadows**: the characters' shadows with soft edges instead of hard,
   stair-stepped ones.
 - **Soft-edged foliage**: grass, leaves and fences with smooth edges instead
@@ -265,6 +273,49 @@ date and builds that too; then `run.bat` in either folder runs its build.
 Once the 1.10 copies exist (`package_all.ps1 -UsUpdateDir/-EuUpdateDir`, see
 *Sharing what you built*) it builds those as well.
 
+### Building with DLSS
+
+Optional, for NVIDIA RTX cards. NVIDIA's SDK is not part of this project and
+may not be shared with it, so it has to be downloaded separately: the source
+code of a release from [github.com/NVIDIA/DLSS](https://github.com/NVIDIA/DLSS/releases)
+(310.9 or newer), unpacked anywhere. Then tell setup where it is, once:
+
+```powershell
+.\setup.ps1 -DlssSdk D:\DLSS-310.9.16
+.\build.ps1
+```
+
+build.ps1 puts `nvngx_dlss.dll`, `nvngx_dlssg.dll` (frame generation) and
+`nvngx_dlssd.dll` (Ray Reconstruction) beside `folklore.exe`. Turn DLSS on in
+the launcher (Graphics) or the engine menu, and frame generation on the
+launcher's Display page or in the engine menu's *Frame rate*; without an RTX
+card, or with those files missing, the menu says why it is off and the game
+draws as before.
+`.\setup.ps1 -DlssSdk none` goes back to building without it.
+
+### Building with ray traced light
+
+Optional, for graphics cards with ray tracing (DirectX Raytracing 1.1). The
+light comes from NVIDIA's RTXGI (its DDGI library), which is not part of this
+project either: download or clone
+[github.com/NVIDIAGameWorks/RTXGI-DDGI](https://github.com/NVIDIAGameWorks/RTXGI-DDGI)
+anywhere, and tell setup where it is, once:
+
+```powershell
+.\setup.ps1 -RtxgiSdk D:\RTXGI-DDGI
+.\build.ps1
+```
+
+Nothing has to be put beside `folklore.exe`. *Ray traced light* on the
+launcher's Graphics page or in the engine menu then has two levels: *Global
+illumination* lights each place by what can really be seen from it instead of
+one colour everywhere; *Global illumination and shadows* also lets houses,
+rocks, trees and people cast real shadows from the sun or the moon, up to
+about 20 m away. Rooms whose light the game has painted on, comic pages and
+menus stay as they are. It is off until you turn it on, and takes effect at
+the next start (after that the level can be changed while playing).
+`.\setup.ps1 -RtxgiSdk none` goes back to building without it.
+
 ### If something fails
 
 - Every step writes a log in `logs\` (`setup-*.log`, `build.log`,
@@ -380,6 +431,43 @@ saved to `folklore_settings.ini`.
   Unlimited runs as fast as your display refreshes (120 or 144 fps on a
   high-refresh monitor, if your PC keeps up); movies still play at their own
   speed. Above 30 is experimental — the game was built for 30.
+- **DLSS frame generation** (off by default; NVIDIA RTX 40 and 50 cards):
+  DLSS makes a picture between every two frames of the game, so 60 fps is
+  shown as 120. Motion looks smoother; the game itself still runs, and
+  answers the controller, at 60, about a hundredth of a second later than
+  without. NVIDIA Reflex is the frame limiter while it runs, which keeps that
+  delay small. The HUD and text are drawn into both pictures, so they stay
+  sharp. Needs DLSS on (*Graphics*; *DLAA* is fine), a build made with
+  NVIDIA's SDK ([Building with DLSS](#building-with-dlss)), and a display with
+  room for two pictures a frame. The game keeps in step with that: at the 60
+  fps setting it runs at 60 on 120 Hz, 72 on 144 Hz and 82 on 165 Hz; a 60 Hz
+  display has room at the 30 fps setting only.
+  With **G-SYNC** the display follows the game instead, so pictures need not
+  wait for its next refresh and are seen sooner. The game then stays just
+  under the display's highest rate, where that still works: 58 frames shown
+  as 116 on 120 Hz, 60 as 120 on anything faster. Nothing to set in the port:
+  turn it on in the NVIDIA Control Panel (*Set up G-SYNC*, for windowed and
+  full screen mode) and play in full screen; the line under the setting then
+  ends in "(G-SYNC)".
+  Menus, movies and the comic pages are shown without made pictures. The line
+  under the setting says what it is doing. Applies at once.
+- **Frame limiter**: what holds the game at that frame rate. The line under it
+  says what is at work. Applies at once.
+  - *Built-in*: the game's own.
+  - *NVIDIA Reflex* (NVIDIA cards): the game waits before it reads the
+    controller, instead of finished frames waiting for the display, so what you
+    do is seen sooner. Frame generation always works with it, whatever is chosen
+    here.
+  - *Reflex 2 (with frame warp)*: Reflex, and every finished picture is turned
+    towards where the camera is by the time you see it. That makes up for most
+    of the delay while you turn the camera with the right stick: measured at 60
+    fps shown as 116, the camera in the picture is 0-8 ms behind instead of 33.
+    The game lets the stick turn the camera in the Netherworld only; everywhere
+    else this is Reflex alone. The HUD stays where it is. What the turn uncovers,
+    a strip at the side and beside things in front, is made up from what is next
+    to it. Needs DLSS on (*Graphics*; *DLAA* is fine) and the North American
+    version 1.00. The warp is this port's own, made for this game's camera:
+    NVIDIA's `nvngx_latewarp.dll` is not needed.
 - **Precise frame limiter**: wakes every 1 ms instead of every 10 ms, so
   frames end on time (on by default).
 - **Motion controls** (on by default): capture Folks by moving the controller,
@@ -420,6 +508,17 @@ saved to `folklore_settings.ini`.
   - *Fullscreen* (borderless; **Alt+Enter** toggles it any time).
   - *Render resolution*: 1x (1280×720, the PS3's), 2x or 3x. Applies on the
     next start.
+  - *DLSS* (off by default; NVIDIA RTX cards): the 3D scene is drawn smaller
+    than the render resolution and rebuilt at it from several frames, with
+    the anti-aliasing done; the HUD, text and menus stay at full resolution.
+    *DLAA* draws it at full size and only does the anti-aliasing (the best
+    picture), *Quality* at two thirds of it each way, then *Balanced*,
+    *Performance* and *Ultra Performance* (a third). It also settles what
+    used to shimmer: thin lines, foliage, the ambient occlusion's grain. It
+    takes the place of *Scene at screen width* and *Anti-aliasing* below;
+    those two still count for the comic pages, which are drawn without DLSS.
+    Needs a build made with NVIDIA's SDK
+    ([Building with DLSS](#building-with-dlss)). Next start.
   - *Scene at screen width* (off by default): the game draws its 3D scene
     twice as wide as the screen, as the PS3's anti-aliasing, so at 3x on a
     21:9 screen the scene is 10240×2160. With this on, at 2x and 3x it is
@@ -440,15 +539,18 @@ saved to `folklore_settings.ini`.
     *Sharpening*.
   - *HDR output* (off by default; also on the launcher's Graphics page):
     for a display with Windows' HDR on (Settings → System → Display → *Use
-    HDR*). The game draws in 8-bit colour, so there is no hidden HDR picture
-    to unlock: this stretches the bright parts of the 3D scene towards the
-    display's peak, as Windows' Auto HDR does, but leaves the HUD, text and
-    menus at paper white so they do not glare. *Paper white* (the
+    HDR*). With it on when the game starts, the scene, effects and bloom are
+    drawn in FP16 instead of the PS3's 8-bit colour, so light above white is
+    kept and tone mapped to the display's peak (RenoDX's PsychoV); the HUD
+    is drawn after that, at paper white, which sets the brightness of
+    everything. Turned on
+    while the game runs, it stretches the 8-bit picture's bright parts
+    instead, as Windows' Auto HDR does, until the next start. *Paper white* (the
     brightness of the HUD and everything not a highlight) follows Windows'
-    *SDR content brightness* by default, so the picture matches HDR off;
+    *SDR content brightness* by default, so it is as bright as with HDR off;
     *Peak brightness* follows what the display reports; either can be set by
-    hand. *Highlights*: how far towards the peak the bright parts go (0% is
-    the same picture as HDR off). Applies at once. If Windows' HDR is off
+    hand, and both apply at once. *Highlights* only appears for the stretched
+    8-bit picture: how far towards the peak its bright parts go. If Windows' HDR is off
     the picture looks washed out, and the menu says so.
   - *Texture detail*: *Sharper* (the default), *Sharpest* or *Original* —
     finer texture levels, so walls, ground and clothing keep their detail
@@ -461,9 +563,36 @@ saved to `folklore_settings.ini`.
   - *Shadows*: *Soft* (the default), *Softer* or *Original* — the
     characters' shadows with soft edges instead of hard, stair-stepped
     ones. Applies at once.
-  - *Ambient occlusion*: *Subtle* (the default), *Strong* or *Off* — soft
-    shading where surfaces meet (corners, under ledges, where characters
-    stand), worked out from the depth buffer. Next start.
+  - *Ambient occlusion*: *Subtle* (the default), *Strong*, *XeGTAO*, *Ray
+    traced* or *Off* — soft shading where surfaces meet (corners, under
+    ledges, where characters stand), worked out from the depth buffer, except
+    for *Ray traced*. *XeGTAO* is Intel's:
+    it follows the shapes more closely, and as a rule it is laid over the
+    scene before its smoke, glows and shadows are drawn, so lights and lit
+    windows keep their brightness; grass and leaves stay as the game draws
+    them. It costs about as much as *Strong* and applies at once. The others
+    do with DLSS, and without it on the next start.
+    *Ray traced* needs what *Ray traced light* needs (below) and works with it
+    or alone. Rays also meet what the picture does not show, and grass and
+    leaves by their shape, so the ground under them gets darker. And they bring
+    the light of what they meet: beside a bright wall a corner stays brighter
+    than beside a dark one. What the sun shines on is left alone where its
+    shadows are ray traced. At once while *Ray traced light* is on, else on the
+    next start. Menus and comic pages keep XeGTAO.
+  - *Ray traced light* (off by default; cards with ray tracing, in a build
+    made with NVIDIA's RTXGI: [Building with ray traced
+    light](#building-with-ray-traced-light)): *Global illumination*, or
+    *Global illumination and shadows*. Next start; after that the level can
+    be changed at once.
+  - *DLSS Ray Reconstruction* (off by default; NVIDIA RTX cards, with *DLSS*
+    and *Ray traced light* on): every pixel sends rays of its own for that
+    light, instead of the light a grid of probes has for the whole area, and
+    DLSS takes the noise out as it rebuilds the picture. Light and shadows get
+    finer: under eaves and benches, between blades of grass, around small
+    things. It does the ambient occlusion too, whatever is chosen above. It
+    costs more; with *DLSS* at *Quality* a frame takes about as long as with
+    *DLAA* without it. Applies at once. Comic pages and rooms whose light is
+    painted on look as they do without it.
   - *Soft-edged foliage* (on by default): grass, leaves and fences are
     cut-out textures, kept or dropped pixel by pixel, so their edges are
     stair-stepped and thin parts flicker in and out as they move. With this
@@ -711,7 +840,9 @@ draws go to `logs\capture-<date-time>\`.
 Each draw's textures are listed in `draws.csv` with the same 16-digit key the
 texture dump and texture packs use (`#<key>`, and `+pack` when a pack's
 replacement was drawn), so a texture seen on screen can be traced to its file
-in `textures\dump` or `textures\replace`.
+in `textures\dump` or `textures\replace`. The shaders of everything drawn in
+those four seconds are in the capture's `hlsl` folder, named by the `pso_key`
+column (`keys.txt` there lists further keys that use the same shaders).
 
 ### Motion watch (for the capture mechanics)
 
@@ -792,8 +923,29 @@ lifted sources and `folklore_settings.ini`.
 - **SMAA** © Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando
   Navarro and Diego Gutierrez, MIT licence (the shader and lookup textures,
   packed in `ps3recomp/libs/video/rsx_smaa_data.h` with their licence).
+- [RenoDX](https://github.com/clshortfuse/renodx) by Carlos Lopez Jr. (MIT):
+  the PsychoV tone mapper for HDR output, in
+  `ps3recomp/libs/video/rsx_psychov_data.h` with its licence.
+- [XeGTAO](https://github.com/GameTechDev/XeGTAO) © Intel Corporation, MIT
+  licence (the ambient occlusion shader, in
+  `ps3recomp/libs/video/rsx_xegtao_data.h` with its licence).
+- [reflex2warp](https://github.com/JeanueOW/reflex2warp) (MIT), which brings
+  NVIDIA's Frame Warp to other games: the idea for this port's own (no code of
+  it is in here).
+- The [inFAMOUS 2 port](https://github.com/SamiEnazi/infamous2-port) (MIT),
+  whose engine comes from the same toolkit: reading the drawing commands in
+  whole headers, and using stored models in place, are its ideas (no code of
+  it is in here).
 - **FFmpeg** (LGPL) is downloaded by setup for the cutscenes; it is not part
   of this repository.
+- **NVIDIA DLSS** is NVIDIA's, under its own licence; neither the SDK nor
+  `nvngx_dlss.dll`, `nvngx_dlssg.dll` and `nvngx_dlssd.dll` are part of this
+  repository ([Building with DLSS](#building-with-dlss)). **NVIDIA RTXGI** (its DDGI
+  library, for ray traced light) is NVIDIA's as well, under its own licence,
+  and not part of this repository ([Building with ray traced
+  light](#building-with-ray-traced-light)). **NVIDIA Reflex** is reached
+  through the graphics driver, as [NVAPI](https://github.com/NVIDIA/nvapi)'s
+  public header (MIT) describes it.
 - Folklore is © Sony Interactive Entertainment / Game Republic. This project
   is not affiliated with or endorsed by Sony or Game Republic, contains none
   of their code or data, and requires your own legally obtained copy of the

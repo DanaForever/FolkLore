@@ -371,7 +371,7 @@ namespace
         defaultEnvironment("LD_DRAW_DUMP", captureDirectory);
         defaultEnvironment("LD_DRAW_DUMP_EVERY", "100000");
         defaultEnvironment("LD_VB_DUMP", captureDirectory);
-        defaultEnvironment("LD_HLSL_DUMP", captureDirectory + "\\hlsl");
+        defaultEnvironment("LD_CAPTURE_HLSL", captureDirectory + "\\hlsl");
     }
 
     /* Start this exe again on `eboot`, the way run.ps1 starts it, and wait.

@@ -28,6 +28,19 @@
  * depth buffer bound, so soft shading where surfaces meet can be worked out
  * from depth alone and multiplied in (kAmbient below). With the original
  * depth of field and occlusion on, the pass keeps the game's two taps.
+ *
+ * When DLSS has made the picture it reads (LD_SCENE_UPSCALED, which the
+ * renderer sets draw by draw: the comic pages go without DLSS) the pass no
+ * longer resolves anything: that picture is already the screen's size and
+ * antialiased, so what is in focus is taken as it is instead of from two taps
+ * beside each other, and the occlusion has been done before, on the picture
+ * DLSS was given (kShade), so that its pattern is smoothed out over the
+ * frames. With DLSS on the pass is replaced whatever the settings are.
+ *
+ * The occlusion can also be Intel's XeGTAO instead, which the renderer applies
+ * to the scene itself before its smoke and glows are drawn
+ * (rsx_live_draw_set_gtao). The pass then adds none (LD_SCENE_OCCLUDED, also
+ * set draw by draw).
  */
 #include "engine_settings.h"
 
@@ -36,6 +49,9 @@
 #include <string>
 
 extern "C" void rsx_live_draw_set_ps_replacement(uint64_t sourceHash, const char* hlsl);
+extern "C" void rsx_live_draw_set_scene_shade(const char* hlsl);
+extern "C" void rsx_live_draw_set_gtao(float radius, float fadeFrom, float fadeTo);
+extern "C" int rsx_live_draw_get_dlss(const char** status);
 
 namespace
 {
@@ -50,6 +66,12 @@ namespace
     const char* const kCommon = R"HLSL(
 #ifndef LD_SCENE_SQUEEZE
 #define LD_SCENE_SQUEEZE 0.5
+#endif
+#ifndef LD_SCENE_UPSCALED
+#define LD_SCENE_UPSCALED false
+#endif
+#ifndef LD_SCENE_OCCLUDED
+#define LD_SCENE_OCCLUDED false
 #endif
 float4 _rsx_zeta_argb(Texture2D depthTexture, SamplerState depthSampler, float2 coordinate) {
     float depth = saturate(depthTexture.SampleLevel(depthSampler, coordinate, 0).x);
@@ -124,9 +146,12 @@ float2 folkloreAxisScale() { return float2(fp_constants[9].x, fp_constants[10].y
      * (so a character does not cast a halo on the far background). The sky
      * (depth at the far plane) gets none. */
     const char* const kAmbient = R"HLSL(
+#ifndef FOLKLORE_DEPTH
+#define FOLKLORE_DEPTH rsx_tex[1]
+#endif
 static const float folkloreTanHalfFov = 0.57735;
 float folkloreViewDistance(int2 texel, int2 depthSize) {
-    float depth = rsx_tex[1].Load(int3(clamp(texel, int2(0, 0), depthSize - 1), 0)).x;
+    float depth = FOLKLORE_DEPTH.Load(int3(clamp(texel, int2(0, 0), depthSize - 1), 0)).x;
     return 1.0 / max(1.0 - saturate(depth), 1.0e-7);
 }
 float3 folkloreViewPosition(float2 coordinate, float viewDistance, float aspect) {
@@ -134,15 +159,15 @@ float3 folkloreViewPosition(float2 coordinate, float viewDistance, float aspect)
     return float3(ndc.x * aspect * folkloreTanHalfFov * viewDistance,
                   ndc.y * folkloreTanHalfFov * viewDistance, viewDistance);
 }
-float folkloreAmbient(float2 coordinate, float2 screenPosition) {
+float folkloreAmbient(float2 coordinate, float2 screenPosition, float turn) {
     uint depthWidth, depthHeight;
-    rsx_tex[1].GetDimensions(depthWidth, depthHeight);
+    FOLKLORE_DEPTH.GetDimensions(depthWidth, depthHeight);
     const int2 depthSize = int2(max(depthWidth, 1u), max(depthHeight, 1u));
     // The scene is supersampled twice across (unless drawn at screen width),
     // so its picture is half as wide.
     const float aspect = LD_SCENE_SQUEEZE * (float)depthSize.x / (float)depthSize.y;
     const int2 centreTexel = int2(coordinate * (float2)depthSize);
-    const float centreDepth = saturate(rsx_tex[1].Load(int3(clamp(centreTexel, int2(0, 0), depthSize - 1), 0)).x);
+    const float centreDepth = saturate(FOLKLORE_DEPTH.Load(int3(clamp(centreTexel, int2(0, 0), depthSize - 1), 0)).x);
     if (centreDepth >= folkloreAmbientSkyDepth) {
         return 1.0;
     }
@@ -168,7 +193,7 @@ float folkloreAmbient(float2 coordinate, float2 screenPosition) {
     const float2 discRadius = float2(folkloreAmbientRadius / aspect, folkloreAmbientRadius);
     const float reach = folkloreAmbientRange * centreDistance;
     const uint2 patternCell = (uint2)screenPosition & 3u;
-    const float patternTurn = (float)((patternCell.x * 4u + patternCell.y * 9u) & 15u) / 16.0;
+    const float patternTurn = (float)((patternCell.x * 4u + patternCell.y * 9u) & 15u) / 16.0 + turn;
     const int tapCount = 16;
     const float goldenAngle = 2.39996323;
     float occlusion = 0.0;
@@ -199,8 +224,10 @@ float4 main(PSInput input) : SV_TARGET {
     const float2 coordinate = input.tc0.xy;
     const float sharpFactor = folkloreSharpFactor();
     const float factor = folkloreBlurFactor(coordinate);
-    // The game's two taps: exactly the original image where it is sharp.
-    const float2 pairOffset = factor * folkloreAxisScale();
+    const bool upscaled = LD_SCENE_UPSCALED;
+    // The game's two taps: exactly the original image where it is sharp. From
+    // a picture that is resolved already they part only as far as it is blurred.
+    const float2 pairOffset = (upscaled ? max(factor - sharpFactor, 0.0) : factor) * folkloreAxisScale();
     float3 original = 0.5 * (rsx_tex[0].Sample(rsx_samp[0], coordinate - pairOffset).xyz +
                              rsx_tex[0].Sample(rsx_samp[0], coordinate + pairOffset).xyz);
     const float alpha = rsx_tex[0].Sample(rsx_samp[0], coordinate).w;
@@ -213,10 +240,11 @@ float4 main(PSInput input) : SV_TARGET {
     const float2 screenPixels = float2(LD_SCENE_SQUEEZE * (float)max(sceneWidth, 1u), (float)max(sceneHeight, 1u));
     const float radiusPixels = length(pairOffset * screenPixels);
     float ambient = 1.0;
-    if (folkloreAmbientStrength > 0.0) {
+    if (folkloreAmbientStrength > 0.0 && !upscaled && !LD_SCENE_OCCLUDED) {
         const float blurFade = blurAmount > 0.0 ? saturate(radiusPixels / 4.0) : 0.0;
         if (blurFade < 1.0) {
-            ambient = lerp(1.0, folkloreAmbient(coordinate, input.position.xy), folkloreAmbientStrength * (1.0 - blurFade));
+            ambient = lerp(1.0, folkloreAmbient(coordinate, input.position.xy, 0.0),
+                           folkloreAmbientStrength * (1.0 - blurFade));
         }
     }
     if (!folkloreSmoothBlur || !(blurAmount > 0.0)) {
@@ -261,28 +289,63 @@ float4 main(PSInput input) : SV_TARGET {
         return options;
     }
 
+    /* The occlusion on its own, for the renderer to apply before DLSS. */
+    const char* const kShade = R"HLSL(
+float rsx_scene_shade(uint2 pixel, float2 coordinate, float turn) {
+    return lerp(1.0, folkloreAmbient(coordinate, (float2)pixel, turn), folkloreAmbientStrength);
+}
+)HLSL";
+
+    const float kAmbientStrengths[3] = {0.0f, 0.6f, 1.0f};
+
+    const char* sceneShader(int ambientIndex)
+    {
+        static std::string texts[3];
+        std::string& text = texts[ambientIndex];
+        if (text.empty())
+        {
+            text = std::string("#define FOLKLORE_DEPTH sceneDepth\n#define LD_SCENE_SQUEEZE 1.0\n") +
+                   optionsText(false, kAmbientStrengths[ambientIndex]) + kAmbient + kShade;
+        }
+        return text.c_str();
+    }
+
     /* Every combination is built once and kept: the renderer holds on to
      * the pointer it is given. Index: version (2) x blur (2) x occlusion (3). */
     const char* passShader(int versionIndex, bool smoothBlur, int ambientIndex)
     {
         static std::string texts[2][2][3];
-        static const float ambientStrengths[3] = {0.0f, 0.6f, 1.0f};
         std::string& text = texts[versionIndex][smoothBlur ? 1 : 0][ambientIndex];
         if (text.empty())
         {
-            text = std::string(kCommon) + optionsText(smoothBlur, ambientStrengths[ambientIndex]) +
+            text = std::string(kCommon) + optionsText(smoothBlur, kAmbientStrengths[ambientIndex]) +
                    (versionIndex == 0 ? kFarOnly : kTwoSided) + kAmbient + kBody;
         }
         return text.c_str();
     }
 }
 
+/* XeGTAO's numbers, in the game's units, about ten to a metre (a bicycle wheel
+ * is 7.4 across). It goes out as the game's haze comes in, which is mixed into
+ * the same colours and would be darkened with them: that starts 150 to 220
+ * units away and is at its thickest by 850 to 1000. */
+constexpr float kGtaoRadius = 7.0f;
+constexpr float kGtaoFadeFrom = 200.0f;
+constexpr float kGtaoFadeTo = 1200.0f;
+
 void engineDepthOfFieldApply()
 {
     const EngineSettings& settings = engineSettings();
     const bool smoothBlur = settings.depthOfField == EngineSettings::DepthOfField::Smooth;
-    const int ambientIndex = (int)settings.ambientOcclusion;
-    const bool replace = smoothBlur || ambientIndex != 0;
+    /* By rays (rsx_live_draw_set_rtao) it is the same step of the renderer. */
+    const bool gtao = settings.ambientOcclusion == EngineSettings::AmbientOcclusion::XeGtao ||
+                      settings.ambientOcclusion == EngineSettings::AmbientOcclusion::RayTraced;
+    const int ambientIndex = gtao ? 0 : (int)settings.ambientOcclusion;
+    rsx_live_draw_set_gtao(gtao ? kGtaoRadius : 0.0f, kGtaoFadeFrom, kGtaoFadeTo);
+    /* Also while DLSS runs and has just been turned off for the next start. */
+    const bool replace = smoothBlur || ambientIndex != 0 || settings.dlss != EngineSettings::Dlss::Off ||
+                         rsx_live_draw_get_dlss(nullptr) != 0;
     rsx_live_draw_set_ps_replacement(kFarOnlyHash, replace ? passShader(0, smoothBlur, ambientIndex) : nullptr);
     rsx_live_draw_set_ps_replacement(kTwoSidedHash, replace ? passShader(1, smoothBlur, ambientIndex) : nullptr);
+    rsx_live_draw_set_scene_shade(ambientIndex != 0 ? sceneShader(ambientIndex) : nullptr);
 }

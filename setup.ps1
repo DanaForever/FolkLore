@@ -46,6 +46,14 @@ param(
     [string]$LibsrePrx = '',
     # The same, chosen with a file picker.
     [switch]$WithLibsre,
+    # Optional, for DLSS on NVIDIA RTX cards: the folder of NVIDIA's DLSS SDK
+    # (github.com/NVIDIA/DLSS, the one with include, lib and doc in it).
+    # Remembered for later runs and for build.ps1; "none" forgets it.
+    [string]$DlssSdk = '',
+    # Optional, for ray traced light (cards with ray tracing): the folder of
+    # NVIDIA's RTXGI-DDGI SDK (github.com/NVIDIAGameWorks/RTXGI-DDGI, the one
+    # with rtxgi-sdk in it). Remembered; "none" forgets it.
+    [string]$RtxgiSdk = '',
     # Accepted for old command lines; libsre is not lifted unless asked for.
     [switch]$SkipLibsre
 )
@@ -53,6 +61,30 @@ param(
 . (Join-Path $PSScriptRoot 'common.ps1')
 
 New-Item -ItemType Directory -Force -Path $Tools, $Downloads, $LogDir | Out-Null
+if ($DlssSdk -eq 'none')
+{
+    Remove-Item -LiteralPath $DlssSdkFile -ErrorAction SilentlyContinue
+}
+elseif ($DlssSdk)
+{
+    if (-not (Test-DlssSdk $DlssSdk))
+    {
+        throw "$DlssSdk is not the DLSS SDK (310.9 or newer): it needs include\nvsdk_ngx.h, nvsdk_ngx_helpers_dlssg_d3d.h and nvsdk_ngx_helpers_dlssd_d3d.h, lib\Windows_x86_64\x64\nvsdk_ngx_d.lib, and nvngx_dlss.dll, nvngx_dlssg.dll and nvngx_dlssd.dll in lib\Windows_x86_64\rel"
+    }
+    Set-Content -LiteralPath $DlssSdkFile -Value (Resolve-Path -LiteralPath $DlssSdk).Path -Encoding utf8
+}
+if ($RtxgiSdk -eq 'none')
+{
+    Remove-Item -LiteralPath $RtxgiSdkFile -ErrorAction SilentlyContinue
+}
+elseif ($RtxgiSdk)
+{
+    if (-not (Test-RtxgiSdk $RtxgiSdk))
+    {
+        throw "$RtxgiSdk is not the RTXGI-DDGI SDK (1.3): it needs the folder rtxgi-sdk with include, shaders and src in it"
+    }
+    Set-Content -LiteralPath $RtxgiSdkFile -Value (Resolve-Path -LiteralPath $RtxgiSdk).Path -Encoding utf8
+}
 
 # ---- What a build kit needs from you: asked first, so the rest runs alone ----
 function Select-WithDialog([string]$kind, [string]$title, [string]$filter)
@@ -692,7 +724,8 @@ Invoke-Native {
         -DCMAKE_BUILD_TYPE=Release `
         -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
         -DPS3RECOMP_FFMPEG_RUNTIME=ON "-DPS3RECOMP_FFMPEG_INCLUDE_DIR=$FfmpegDir\include" `
-        -DPS3RECOMP_CPU_LEVEL=x86-64-v3 2>&1 |
+        -DPS3RECOMP_CPU_LEVEL=x86-64-v3 "-DPS3RECOMP_DLSS_SDK=$(Get-DlssSdk)" `
+        "-DPS3RECOMP_RTXGI_SDK=$(Get-RtxgiSdk)" 2>&1 |
         ForEach-Object { "$_" } | Tee-Object -FilePath $setupLog
 }
 if ($LASTEXITCODE -ne 0) { throw 'ps3recomp configure failed -- see logs\setup-runtime-build.log' }

@@ -28,9 +28,10 @@
 #      lifted game code, build output, game data, logs and settings. The
 #      first time, it creates the copy and runs its setup.ps1 with the dump
 #      (and update) folders. Later, it runs setup.ps1 there again only when
-#      patches\ changed (to reapply them to its ps3recomp) or it is not lifted
-#      from the executable it is for. The copies: the EU disc, and -- once
-#      their update folders have been given -- the US and EU 1.10 updates;
+#      patches\ changed (to reapply them to its ps3recomp), it is not lifted
+#      from the executable it is for, or this folder builds with another DLSS
+#      or RTXGI SDK. The copies: the EU disc, and -- once their update folders
+#      have been given -- the US and EU 1.10 updates;
 #   3. builds each copy;
 #   4. packages them all into this folder's dist\, with the same date-time:
 #      Folklore-<date-time> (US), Folklore-<date-time>_eu (EU),
@@ -214,8 +215,8 @@ function Update-ProjectCopy([string]$copyDir, [string]$release, [string]$label, 
     $global:LASTEXITCODE = 0
 
     # setup.ps1 there: the first time, when it is not lifted from the right
-    # executable, or when patches\ changed (its ps3recomp needs them
-    # reapplied and rebuilt).
+    # executable, when patches\ changed (its ps3recomp needs them reapplied
+    # and rebuilt), or when this folder builds with another DLSS or RTXGI SDK.
     $liftedRelease = Get-LiftedRegionIn $copyDir
     $patchesAfter = Get-FolderFingerprint (Join-Path $copyDir 'patches')
     if (-not $gameDir)
@@ -226,7 +227,16 @@ function Update-ProjectCopy([string]$copyDir, [string]$release, [string]$label, 
     {
         $updateDir = Get-SavedSettingIn $copyDir 'update_dir'
     }
-    if ($firstTime -or $liftedRelease -ne $release -or $patchesBefore -ne $patchesAfter)
+    # The SDKs this folder builds with (tools\dlss_sdk.txt, rtxgi_sdk.txt, not
+    # copied after the first time): the copy's runtime is built with the same.
+    $dlssSdk = Get-DlssSdk
+    $copySdkFile = Join-Path $copyDir 'tools\dlss_sdk.txt'
+    $copyDlssSdk = if (Test-Path -LiteralPath $copySdkFile) { (Get-Content -LiteralPath $copySdkFile -Raw).Trim() -replace '\\', '/' } else { '' }
+    $rtxgiSdk = Get-RtxgiSdk
+    $copySdkFile = Join-Path $copyDir 'tools\rtxgi_sdk.txt'
+    $copyRtxgiSdk = if (Test-Path -LiteralPath $copySdkFile) { (Get-Content -LiteralPath $copySdkFile -Raw).Trim() -replace '\\', '/' } else { '' }
+    if ($firstTime -or $liftedRelease -ne $release -or $patchesBefore -ne $patchesAfter -or $dlssSdk -ne $copyDlssSdk -or
+        $rtxgiSdk -ne $copyRtxgiSdk)
     {
         if (-not $gameDir -or ($usesUpdate -and -not $updateDir))
         {
@@ -237,6 +247,8 @@ function Update-ProjectCopy([string]$copyDir, [string]$release, [string]$label, 
         {
             $setupArguments += @('-UpdateDir', $updateDir)
         }
+        $setupArguments += @('-DlssSdk', $(if ($dlssSdk) { $dlssSdk } else { 'none' }))
+        $setupArguments += @('-RtxgiSdk', $(if ($rtxgiSdk) { $rtxgiSdk } else { 'none' }))
         Invoke-ProjectScript $copyDir 'setup.ps1' $setupArguments
         if ((Get-LiftedRegionIn $copyDir) -ne $release)
         {

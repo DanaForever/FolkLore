@@ -85,6 +85,20 @@ const char* rsx_vp_sca_name(u32 op);
 int rsx_vp_evaluate_position(const u8* ucode, u32 max_bytes, const float inputs[16][4],
                              const u32 constants[][4], float position[4]);
 
+/* What a program's clip position is made of, found without running it: the
+ * renderer compares those constants between two frames to tell what moved
+ * (rsx_live_draw_dlss.h). */
+typedef struct rsx_vp_position_analysis {
+    u32 constants[16];   /* bit n % 32 of word n / 32: the position depends on c[n] */
+    int indexed;         /* constants read through an address register (skinning): any of them may count */
+    int matrix;          /* c[matrix] .. c[matrix + 3] are the rows the position is multiplied by last, or -1 */
+    int flat;            /* w does not depend on the vertex: no perspective, whatever the constants hold */
+    int exact;           /* 0: branches, conditions or texture reads; `constants` is then every constant */
+} rsx_vp_position_analysis;
+
+/* Returns the instruction count, or -1 for invalid or unterminated input. */
+int rsx_vp_analyze_position(const u8* ucode, u32 max_bytes, rsx_vp_position_analysis* analysis);
+
 #ifdef __cplusplus
 }
 #endif

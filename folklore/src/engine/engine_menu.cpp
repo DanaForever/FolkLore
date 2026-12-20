@@ -22,6 +22,7 @@
 #include "engine_motion_watch.h"
 #include "engine_capture_finder.h"
 #include "engine_capture_assist.h"
+#include "engine_cheats.h"
 #include "engine_region.h"
 
 #ifdef _WIN32
@@ -36,6 +37,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -53,6 +55,12 @@ extern "C"
                                         uint32_t width, uint32_t height);
     void rsx_live_draw_set_overlay(rsx_live_overlay_fn fn);
     uint32_t rsx_live_draw_get_render_scale(void);
+    int rsx_live_draw_get_dlss(const char** status);
+    int rsx_live_draw_get_rtgi(const char** status);
+    int rsx_live_draw_get_rtao(const char** status);
+    int rsx_live_draw_get_reconstruction(const char** status);
+    int rsx_live_draw_get_frame_generation(const char** status, double* shownPerSecond);
+    int rsx_live_draw_get_frame_limiter(const char** status);
     int rsx_live_draw_get_texture_pack_stats(uint32_t* filesFound, uint32_t* filesInUse, uint32_t* filesBroken);
     float rsx_live_draw_get_aspect(void);
     int rsx_null_backend_is_fullscreen(void);
@@ -106,6 +114,7 @@ namespace
         EngineSettings::Bloom startBloom = EngineSettings::Bloom::Smooth;
         EngineSettings::IdSouls startIdSouls = EngineSettings::IdSouls::Smooth;
         EngineSettings::AmbientOcclusion startAmbientOcclusion = EngineSettings::AmbientOcclusion::Subtle;
+        EngineSettings::Dlss startDlss = EngineSettings::Dlss::Off;
         EngineSettings::AudioOutput startAudioOutput = EngineSettings::AudioOutput::Automatic;
         bool menuOpen = false;
         bool focusRequested = false;
@@ -944,7 +953,15 @@ namespace
                                        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
         if (ImGui::Begin("##performance", nullptr, flags))
         {
-            ImGui::Text("%.1f fps  %.1f ms", menu.shownFps, menu.shownFrameMs);
+            double shownPerSecond = 0.0;
+            if (rsx_live_draw_get_frame_generation(nullptr, &shownPerSecond))
+            {
+                ImGui::Text("%.1f fps, %.1f shown  %.1f ms", menu.shownFps, shownPerSecond, menu.shownFrameMs);
+            }
+            else
+            {
+                ImGui::Text("%.1f fps  %.1f ms", menu.shownFps, menu.shownFrameMs);
+            }
             /* Game work = frame time minus the limiter's sleep and the time
              * the game spent held back by the renderer; when the renderer is
              * the bottleneck the game waits, and that wait is not game work. */
@@ -975,6 +992,21 @@ namespace
             return true;
         }
         return false;
+    }
+
+    bool radioLimiter(const char* label, EngineSettings::FrameLimiter value, const char* explanation)
+    {
+        EngineSettings& settings = engineSettings();
+        const bool chosen = ImGui::RadioButton(label, settings.frameLimiter == value) && settings.frameLimiter != value;
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("%s", explanation);
+        }
+        if (chosen)
+        {
+            settings.frameLimiter = value;
+        }
+        return chosen;
     }
 
     bool radioScale(const char* label, int value)
@@ -1205,7 +1237,11 @@ namespace
         }
 
         ImGui::SetNextItemWidth(sliderWidth);
-        changed |= ImGui::SliderInt("Highlights##hdr", &settings.hdrHighlights, 0, 100, "%d%%");
+        const bool floatScene = status >= 0 && (status & 4) != 0;
+        if (!floatScene)
+        {
+            changed |= ImGui::SliderInt("Highlights##hdr", &settings.hdrHighlights, 0, 100, "%d%%");
+        }
         if (status >= 0 && !displayHdr)
         {
             ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
@@ -1213,8 +1249,13 @@ namespace
             ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
                                "Settings > System > Display, or the picture looks washed out.");
         }
+        else if (floatScene)
+        {
+            ImGui::TextDisabled("Real HDR: scene and bloom unclamped (FP16), PsychoV tone mapping, HUD at paper white.");
+        }
         else
         {
+            ImGui::TextDisabled("Restart the game for real HDR; until then its 8-bit picture is expanded.");
             ImGui::TextDisabled("Highlights: how far towards the peak the bright parts of the scene go");
             ImGui::TextDisabled("(0%% = the same picture as HDR off).");
         }
@@ -1229,6 +1270,11 @@ namespace
         EngineSettings& settings = engineSettings();
         bool changed = false;
         ImGui::SeparatorText("Graphics");
+        static const char* const openAt = std::getenv("FOLKLORE_OPEN_MENU");
+        if (openAt && std::strcmp(openAt, "graphics") == 0)
+        {
+            ImGui::SetScrollHereY(0.0f);
+        }
         changed |= ImGui::Checkbox("Fullscreen (Alt+Enter)", &settings.fullscreen);
         ImGui::TextUnformatted("Render resolution");
         changed |= radioScale("1x  1280x720 (the PS3's)", 1);
@@ -1246,6 +1292,39 @@ namespace
         else
         {
             ImGui::TextDisabled("Above 1x on a smaller window the image is also supersampled (smoother edges).");
+        }
+        ImGui::TextUnformatted("DLSS (NVIDIA RTX cards; rebuilds the 3D scene at the render resolution)");
+        {
+            static const char* const kDlssLabels[6] = {"Off##dlss",      "DLAA##dlss",        "Quality##dlss",
+                                                       "Balanced##dlss", "Performance##dlss", "Ultra Performance##dlss"};
+            int dlssIndex = (int)settings.dlss;
+            for (int mode = 0; mode < 6; mode++)
+            {
+                if (mode != 0)
+                {
+                    ImGui::SameLine();
+                }
+                if (ImGui::RadioButton(kDlssLabels[mode], &dlssIndex, mode))
+                {
+                    settings.dlss = (EngineSettings::Dlss)dlssIndex;
+                    changed = true;
+                }
+            }
+            const char* dlssStatus = "";
+            const bool dlssRuns = rsx_live_draw_get_dlss(&dlssStatus) != 0;
+            if (settings.dlss != menu.startDlss)
+            {
+                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Now: %s. The change applies when you next start the game.",
+                                   dlssStatus);
+            }
+            else if (dlssRuns)
+            {
+                ImGui::TextDisabled("%s. It does the anti-aliasing too (the comic pages are drawn without it).", dlssStatus);
+            }
+            else if (settings.dlss != EngineSettings::Dlss::Off)
+            {
+                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "%s.", dlssStatus);
+            }
         }
         changed |= ImGui::Checkbox("Scene at screen width (faster at 2x and 3x; next start)", &settings.sceneScreenWidth);
         if (ImGui::IsItemHovered())
@@ -1435,15 +1514,81 @@ namespace
             ambientChanged |= ImGui::RadioButton("Subtle##ao", &ambientIndex, 1);
             ImGui::SameLine();
             ambientChanged |= ImGui::RadioButton("Strong##ao", &ambientIndex, 2);
+            ImGui::SameLine();
+            ambientChanged |= ImGui::RadioButton("XeGTAO##ao", &ambientIndex, 3);
+            ImGui::SameLine();
+            ambientChanged |= ImGui::RadioButton("Ray traced##ao", &ambientIndex, 4);
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("Rays through the scene (RTX cards): they also meet what the picture does not show,\n"
+                                  "and darken the ground under grass and leaves. Pages and menus keep XeGTAO.");
+            }
             if (ambientChanged)
             {
                 settings.ambientOcclusion = (EngineSettings::AmbientOcclusion)ambientIndex;
                 changed = true;
             }
-            if (settings.ambientOcclusion != menu.startAmbientOcclusion)
+            /* XeGTAO comes and goes at once; without DLSS the others are part
+             * of the game's shaders, as they were built at the start. */
+            const auto inRenderer = [](EngineSettings::AmbientOcclusion choice)
+            {
+                return choice == EngineSettings::AmbientOcclusion::XeGtao ||
+                       choice == EngineSettings::AmbientOcclusion::RayTraced;
+            };
+            const EngineSettings::AmbientOcclusion builtIn =
+                inRenderer(menu.startAmbientOcclusion) ? EngineSettings::AmbientOcclusion::Off : menu.startAmbientOcclusion;
+            if (settings.ambientOcclusion != builtIn && !inRenderer(settings.ambientOcclusion) &&
+                !rsx_live_draw_get_dlss(nullptr))
             {
                 ImGui::SameLine();
                 ImGui::TextDisabled("(applies when you next start the game)");
+            }
+            const char* raysStatus = "";
+            if (settings.ambientOcclusion == EngineSettings::AmbientOcclusion::RayTraced &&
+                !rsx_live_draw_get_rtao(&raysStatus))
+            {
+                /* Nothing is wrong with it, but the rays were not asked for when the game started. */
+                if (*raysStatus)
+                {
+                    ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Not available: %s. XeGTAO takes its place.", raysStatus);
+                }
+                else
+                {
+                    ImGui::TextDisabled("Applies when you next start the game; XeGTAO until then.");
+                }
+            }
+        }
+        ImGui::TextUnformatted("Ray traced light (NVIDIA RTXGI, for RTX cards)");
+        {
+            int lightIndex = (int)settings.rayTracing;
+            bool lightChanged = ImGui::RadioButton("Off##rt", &lightIndex, 0);
+            ImGui::SameLine();
+            lightChanged |= ImGui::RadioButton("Global illumination##rt", &lightIndex, 1);
+            ImGui::SameLine();
+            lightChanged |= ImGui::RadioButton("Global illumination and shadows##rt", &lightIndex, 2);
+            if (lightChanged)
+            {
+                settings.rayTracing = (EngineSettings::RayTracing)lightIndex;
+                changed = true;
+            }
+            const char* lightStatus = "";
+            if (!rsx_live_draw_get_rtgi(&lightStatus) && settings.rayTracing != EngineSettings::RayTracing::Off)
+            {
+                ImGui::TextDisabled("(%s)", *lightStatus ? lightStatus : "applies when you next start the game");
+            }
+            changed |= ImGui::Checkbox("DLSS Ray Reconstruction (rays from every pixel, cleaned up by DLSS)",
+                                       &settings.rayReconstruction);
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("Without it the light comes from probes, one set for a whole area. With it every pixel sends\n"
+                                  "rays of its own: finer light and softer shadows, also under grass and around small things.\n"
+                                  "It does the ambient occlusion as well, whatever is chosen above.\n"
+                                  "It costs more: DLSS at Quality with it takes about as long as DLAA without it.");
+            }
+            const char* rebuiltStatus = "";
+            if (!rsx_live_draw_get_reconstruction(&rebuiltStatus) && settings.rayReconstruction && *rebuiltStatus)
+            {
+                ImGui::TextDisabled("(%s)", rebuiltStatus);
             }
         }
         changed |= ImGui::Checkbox("Soft-edged foliage (smooth grass, leaves and fences, no shimmer)",
@@ -1530,6 +1675,73 @@ namespace
         }
     }
 
+    /* Karma and cloaks: changes to the game being played. */
+    void drawGameCheats()
+    {
+        engineCheatsRequestStatus();
+        const CheatStatus status = engineCheatsStatus();
+        if (!status.gameLoaded)
+        {
+            ImGui::TextDisabled("Load a save or start a game to release Karma or get cloaks.");
+            return;
+        }
+        const char* const playerNames[2] = {"Keats", "Ellen"};
+        for (int player = 0; player < 2; player++)
+        {
+            if (status.folksHeld[player])
+            {
+                ImGui::Text("%s: %d Folk%s, %d of %d Karma released.", playerNames[player], status.folksHeld[player],
+                            status.folksHeld[player] == 1 ? "" : "s", status.karmaReleased[player],
+                            status.karmaTotal[player]);
+            }
+        }
+        const bool everythingReleased = status.karmaReleased[0] == status.karmaTotal[0] &&
+                                        status.karmaReleased[1] == status.karmaTotal[1];
+        ImGui::BeginDisabled(everythingReleased);
+        if (ImGui::Button("Release all Karma of the Folks you have"))
+        {
+            engineCheatsRequestReleaseKarma();
+        }
+        ImGui::EndDisabled();
+        ImGui::Text("Ellen's cloaks (change at a portal):");
+        for (int cloakIndex = 0; cloakIndex < kCheatCloakCount; cloakIndex++)
+        {
+            if (cloakIndex % 3)
+            {
+                ImGui::SameLine();
+            }
+            ImGui::BeginDisabled(status.hasCloak[cloakIndex]);
+            if (ImGui::Button(engineCheatsCloakName(cloakIndex)))
+            {
+                engineCheatsRequestCloak(cloakIndex);
+            }
+            ImGui::EndDisabled();
+        }
+        ImGui::TextDisabled("Kept by your next save in the game. To be able to go back, take a snapshot below first.");
+    }
+
+    /* The cheats (engine_cheats.cpp): the game's main thread does them, a
+     * frame after the button. */
+    bool drawCheats()
+    {
+        ImGui::SeparatorText("Cheats");
+        static const char* const openAt = std::getenv("FOLKLORE_OPEN_MENU");
+        if (openAt && !std::strcmp(openAt, "cheats"))
+        {
+            ImGui::SetScrollHereY(0.0f);
+        }
+        if (!engineCheatsAvailable())
+        {
+            ImGui::TextDisabled("Only for the North American 1.00 release.");
+            return false;
+        }
+        drawGameCheats();
+        const bool changed = ImGui::Checkbox("The Cloak of Twilight shortens MC recovery, like the Midnight Sun",
+                                             &engineSettings().twilightMcRecovery);
+        ImGui::TextDisabled("MC comes back at 20 a second instead of 12. Not stored in your save; switch it any time.");
+        return changed;
+    }
+
     void drawMenu(float displayWidth, float displayHeight)
     {
         EngineSettings& settings = engineSettings();
@@ -1553,6 +1765,56 @@ namespace
             changed |= radioCap("60 fps (experimental)", FrameRateCap::Sixty);
             changed |= radioCap("Unlimited (up to your display's refresh rate, e.g. 120 or 144 Hz)", FrameRateCap::Unlimited);
             ImGui::TextDisabled("Above 30 fps the game logic may run differently (timing).");
+            changed |= ImGui::Checkbox("DLSS frame generation (RTX 40 and 50 cards; 60 fps shown as 120)",
+                                       &settings.frameGeneration);
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("DLSS makes a picture between every two frames of the game. It looks smoother;\n"
+                                  "the controls answer as at the game's own rate, a little later. NVIDIA Reflex\n"
+                                  "is the frame limiter then. Menus and movies are shown without it.");
+            }
+            if (settings.frameGeneration)
+            {
+                const char* frameGenerationStatus = "";
+                if (rsx_live_draw_get_frame_generation(&frameGenerationStatus, nullptr))
+                {
+                    ImGui::TextDisabled("%s.", frameGenerationStatus);
+                }
+                else
+                {
+                    ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "%s.", frameGenerationStatus);
+                }
+            }
+            ImGui::TextUnformatted("Frame limiter");
+            ImGui::SameLine();
+            changed |= radioLimiter("Built-in", EngineSettings::FrameLimiter::BuiltIn,
+                                    "The game's own. (Frame generation has NVIDIA Reflex do it, whatever is chosen here.)");
+            ImGui::SameLine();
+            changed |= radioLimiter("NVIDIA Reflex", EngineSettings::FrameLimiter::Reflex,
+                                    "The game waits before it reads the controller, instead of finished frames\n"
+                                    "waiting for the display: what you do is seen sooner.");
+            ImGui::SameLine();
+            changed |= radioLimiter("Reflex 2 (with frame warp)", EngineSettings::FrameLimiter::ReflexWarp,
+                                    "Reflex, and every finished picture is turned towards where the camera is by the\n"
+                                    "time you see it. That makes up for most of the delay whenever you turn the\n"
+                                    "camera with the right stick, which the game allows in the Netherworld only.\n"
+                                    "Needs DLSS (DLAA will do). The warp is the port's own, made for this camera.");
+            if (changed)
+            {
+                engineSettingsApplyGraphics();   /* the renderer keeps the frame rate, with Reflex */
+            }
+            if (settings.frameGeneration || settings.frameLimiter != EngineSettings::FrameLimiter::BuiltIn)
+            {
+                const char* limiterStatus = "";
+                if (rsx_live_draw_get_frame_limiter(&limiterStatus))
+                {
+                    ImGui::TextDisabled("%s.", limiterStatus);
+                }
+                else
+                {
+                    ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "%s.", limiterStatus);
+                }
+            }
 
             ImGui::SeparatorText("Controls");
             if (ImGui::Checkbox("Motion controls (move the controller to capture Folks)", &settings.motionControls))
@@ -1637,6 +1899,7 @@ namespace
             changed |= drawGraphics();
             changed |= drawGameFiles();
             drawDownloadableContent();
+            changed |= drawCheats();
 
             ImGui::SeparatorText("Display");
             changed |= ImGui::Checkbox("Performance overlay", &settings.showPerformanceOverlay);
@@ -1698,6 +1961,11 @@ namespace
             engineNoteLogoStart();
         }
         bool toggle = (chordNow && !chordBefore) || (toggleKey && !menu.previousToggleKey);
+        /* FOLKLORE_OPEN_MENU=1 (or graphics or cheats, at that section): open from the
+         * start, for pictures of it. */
+        static bool openAtStart = std::getenv("FOLKLORE_OPEN_MENU") != nullptr;
+        toggle |= openAtStart;
+        openAtStart = false;
         if (menu.menuOpen && !toggle)
         {
             if ((escapeKey && !menu.previousEscape) || (pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_START)))
@@ -1819,6 +2087,7 @@ namespace
             menu.startBloom = engineSettings().bloom;
             menu.startIdSouls = engineSettings().idSouls;
             menu.startAmbientOcclusion = engineSettings().ambientOcclusion;
+            menu.startDlss = engineSettings().dlss;
             menu.startAudioOutput = engineSettings().audioOutput;
             if (!initialize((ID3D12Device*)device, (ID3D12CommandQueue*)queue, (DXGI_FORMAT)format, height))
             {

@@ -136,6 +136,14 @@ if ($Kind -eq 'Binaries')
     Write-Step 'folklore.exe'
     Copy-Item $exe $package
 
+    # NVIDIA's DLLs are not ours to hand on: a package goes without them, and
+    # the DLSS settings say so there.
+    if (Test-Path (Join-Path $PortDir 'build\nvngx_dlss.dll'))
+    {
+        Write-Host '    without nvngx_dlss*.dll (NVIDIA''s licence): for DLSS on your own PC, copy them' -ForegroundColor Yellow
+        Write-Host '    from folklore\build beside folklore.exe in the package' -ForegroundColor Yellow
+    }
+
     # FolkloreLauncher.exe: folders, DLC and settings in one window, then
     # Play. Its picture is launcher_art.jpg (or .png) from the project folder,
     # when there is one (it is not in the repository).
@@ -205,6 +213,15 @@ if ($Kind -eq 'Binaries')
         if (Test-Path $entry.Value)
         {
             Copy-Item $entry.Value (Join-Path $licenceFolder $entry.Key)
+        }
+    }
+    # NVIDIA's RTXGI, when the exe is built with ray traced light.
+    if (Test-Path -LiteralPath $RtxgiSdkFile)
+    {
+        $rtxgiLicence = "$((Get-Content -LiteralPath $RtxgiSdkFile -Raw).Trim())\License.txt"
+        if (Test-Path -LiteralPath $rtxgiLicence)
+        {
+            Copy-Item -LiteralPath $rtxgiLicence -Destination (Join-Path $licenceFolder 'RTXGI-LICENSE.txt')
         }
     }
 

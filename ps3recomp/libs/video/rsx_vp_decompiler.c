@@ -981,3 +981,306 @@ int rsx_vp_evaluate_position(const u8* ucode, u32 max_bytes, const float inputs[
     memcpy(position, outputPosition, sizeof(outputPosition));
     return 0;
 }
+
+/* ---- what a position depends on (rsx_vp_analyze_position) ---------------- */
+
+/* Per register component: the constants its value was made from, whether a
+ * vertex attribute went into it, and the constant a dot product with it made
+ * it from (a matrix row), or -1. */
+typedef struct
+{
+    u32 constants[16];
+    s16 row;
+    u16 varies;
+} vp_origin;
+
+typedef struct
+{
+    vp_origin temps[32][4];
+    vp_origin addresses[2][4];
+    vp_origin position[4];
+    int indexed;
+    int exact;
+} vp_origin_state;
+
+static void vp_origin_merge(vp_origin* target, const vp_origin* source)
+{
+    for (u32 word = 0; word < 16; word++)
+    {
+        target->constants[word] |= source->constants[word];
+    }
+    target->varies |= source->varies;
+}
+
+/* Component `component` of a source operand. */
+static void vp_origin_of_source(vp_origin_state* state, u32 src, int isAbs, u32 constSrc, int indexConst,
+                                u32 addressSelect, u32 addressSwizzle, u32 component, vp_origin* result)
+{
+    static const u32 swizzleShift[4] = { 14u, 12u, 10u, 8u };
+    const u32 regType = src & 3u;
+    const u32 from = (src >> swizzleShift[component]) & 3u;
+    memset(result, 0, sizeof(*result));
+    result->row = -1;
+    if (regType == 2u)
+    {
+        result->varies = 1;              /* a vertex attribute */
+        return;
+    }
+    if (regType == 3u)
+    {
+        if (indexConst)
+        {
+            state->indexed = 1;
+            vp_origin_merge(result, &state->addresses[addressSelect & 1u][addressSwizzle & 3u]);
+            return;
+        }
+        const u32 slot = constSrc & 511u;
+        result->constants[slot >> 5] |= 1u << (slot & 31u);
+        return;
+    }
+    *result = state->temps[((src >> 2) & 0x3Fu) & 31u][from];
+    if (isAbs || ((src >> 16) & 1u))
+    {
+        result->row = -1;
+    }
+}
+
+/* The constant a source operand is as a whole (x, y, z, w in order, as it
+ * is), or -1. */
+static int vp_whole_constant(u32 src, int isAbs, u32 constSrc, int indexConst)
+{
+    const int inOrder = ((src >> 14) & 3u) == 0u && ((src >> 12) & 3u) == 1u && ((src >> 10) & 3u) == 2u &&
+                        ((src >> 8) & 3u) == 3u;
+    return (src & 3u) == 3u && !indexConst && !isAbs && !((src >> 16) & 1u) && inOrder ? (int)(constSrc & 511u) : -1;
+}
+
+static void vp_origin_store(vp_origin target[4], const vp_origin value[4], u32 mask, int keepOld)
+{
+    for (u32 component = 0; component < 4; component++)
+    {
+        if (!(mask & (1u << component)))
+        {
+            continue;
+        }
+        if (keepOld)
+        {
+            vp_origin_merge(&target[component], &value[component]);
+            target[component].row = -1;
+        }
+        else
+        {
+            target[component] = value[component];
+        }
+    }
+}
+
+int rsx_vp_analyze_position(const u8* ucode, u32 max_bytes, rsx_vp_position_analysis* analysis)
+{
+    if (!ucode || !analysis)
+    {
+        return -1;
+    }
+    memset(analysis, 0, sizeof(*analysis));
+    analysis->matrix = -1;
+    vp_origin_state state;
+    memset(&state, 0, sizeof(state));
+    for (u32 reg = 0; reg < 32; reg++)
+    {
+        for (u32 component = 0; component < 4; component++)
+        {
+            state.temps[reg][component].row = -1;
+        }
+    }
+    for (u32 component = 0; component < 4; component++)
+    {
+        state.addresses[0][component].row = -1;
+        state.addresses[1][component].row = -1;
+        state.position[component].row = -1;
+    }
+    state.exact = 1;
+    u32 offset = 0;
+    int instructionCount = 0;
+    int ended = 0;
+    int branched = 0;
+    while (offset + 16 <= max_bytes && instructionCount < RSX_VP_MAX_INSTR)
+    {
+        const u32 d0 = rd_le(ucode + offset + 0);
+        const u32 d1 = rd_le(ucode + offset + 4);
+        const u32 d2 = rd_le(ucode + offset + 8);
+        const u32 d3 = rd_le(ucode + offset + 12);
+        offset += 16;
+        instructionCount++;
+
+        const u32 vecOp = (d1 >> 22) & 0x1Fu;
+        const u32 scaOp = (d1 >> 27) & 0x1Fu;
+        const u32 constSrc = (d1 >> 12) & 0x3FFu;
+        const int indexConst = (d3 >> 1) & 1;
+        const u32 sources[3] = { ((d2 >> 23) & 0x1FFu) | ((d1 & 0xFFu) << 9), (d2 >> 6) & 0x1FFFFu,
+                                 ((d3 >> 21) & 0x7FFu) | ((d2 & 0x3Fu) << 11) };
+        const int absolute[3] = { (d0 >> 21) & 1, (d0 >> 22) & 1, (d0 >> 23) & 1 };
+        const u32 addressSelect = (d0 >> 24) & 1u;
+        const u32 addressSwizzle = d0 & 3u;
+        const int saturate = (d0 >> 26) & 1;
+        const int conditional = ((d0 >> 13) & 1) && ((d0 >> 10) & 7u) != 7u;
+        const u32 dstTemp = (d0 >> 15) & 0x3Fu;
+        const u32 dstOut = (d3 >> 2) & 0x1Fu;
+        const u32 scaDstTemp = (d3 >> 7) & 0x3Fu;
+        const int vecResult = (d0 >> 30) & 1;
+        const u32 vecMask = ((d3 >> 16) & 1u) | (((d3 >> 15) & 1u) << 1) | (((d3 >> 14) & 1u) << 2) |
+                            (((d3 >> 13) & 1u) << 3);
+        const u32 scaMask = ((d3 >> 20) & 1u) | (((d3 >> 19) & 1u) << 1) | (((d3 >> 18) & 1u) << 2) |
+                            (((d3 >> 17) & 1u) << 3);
+
+        if (vp_is_flow(scaOp) || conditional)
+        {
+            state.exact = 0;             /* what a branch or a condition reads is not followed */
+        }
+        /* From the first branch on any instruction may be jumped over: what it
+         * writes is added to what was there, like a conditional write. */
+        branched |= vp_is_flow(scaOp);
+        const int keepOld = conditional || branched;
+        /* Both units read the registers as they were before the instruction,
+         * but the evaluator and the HLSL run them one after the other: same here. */
+        if (vecMask && vecOp)
+        {
+            vp_origin value[4];
+            vp_origin operand[3][4];
+            int exactUse = 1;
+            const u32 use = vec_source_use(vecOp, &exactUse);
+            if (!exactUse || vecOp == 0x19u)
+            {
+                state.exact = 0;         /* an unknown operation, or a texture read */
+            }
+            for (u32 source = 0; source < 3; source++)
+            {
+                for (u32 component = 0; component < 4; component++)
+                {
+                    memset(&operand[source][component], 0, sizeof(vp_origin));
+                    operand[source][component].row = -1;
+                    if (use & (1u << source))
+                    {
+                        vp_origin_of_source(&state, sources[source], absolute[source], constSrc, indexConst,
+                                            addressSelect, addressSwizzle, component, &operand[source][component]);
+                    }
+                }
+            }
+            const int perComponent = vecOp != 0x05u && vecOp != 0x06u && vecOp != 0x07u && vecOp != 0x08u;
+            for (u32 component = 0; component < 4; component++)
+            {
+                memset(&value[component], 0, sizeof(vp_origin));
+                value[component].row = -1;
+                for (u32 source = 0; source < 3; source++)
+                {
+                    for (u32 from = 0; from < 4; from++)
+                    {
+                        if (!perComponent || from == component)
+                        {
+                            vp_origin_merge(&value[component], &operand[source][from]);
+                        }
+                    }
+                }
+                if (vecOp == 0x01u && !saturate)
+                {
+                    value[component].row = operand[0][component].row;
+                }
+                else if ((vecOp == 0x06u || vecOp == 0x07u) && !saturate)
+                {
+                    const int firstRow = vp_whole_constant(sources[0], absolute[0], constSrc, indexConst);
+                    const int secondRow = vp_whole_constant(sources[1], absolute[1], constSrc, indexConst);
+                    value[component].row = (s16)(secondRow >= 0 ? secondRow : (vecOp == 0x07u ? firstRow : -1));
+                }
+            }
+            if (vecOp == 0x0Du)
+            {
+                if (dstTemp != 0x3Fu)
+                {
+                    vp_origin_store(state.addresses[dstTemp & 1u], value, vecMask, keepOld);
+                }
+            }
+            else
+            {
+                if (vecResult && dstOut == 0u)
+                {
+                    vp_origin_store(state.position, value, vecMask, keepOld);
+                }
+                if (dstTemp != 0x3Fu)
+                {
+                    vp_origin_store(state.temps[dstTemp & 31u], value, vecMask, keepOld);
+                }
+            }
+        }
+        if (scaMask && scaOp && !vp_is_flow(scaOp))
+        {
+            vp_origin operand[4];
+            vp_origin value[4];
+            int exactUse = 1;
+            (void)sca_source_use(scaOp, &exactUse);
+            if (!exactUse)
+            {
+                state.exact = 0;
+            }
+            for (u32 component = 0; component < 4; component++)
+            {
+                vp_origin_of_source(&state, sources[2], absolute[2], constSrc, indexConst, addressSelect,
+                                    addressSwizzle, component, &operand[component]);
+            }
+            for (u32 component = 0; component < 4; component++)
+            {
+                value[component] = scaOp == 0x01u ? operand[component] : operand[0];
+                if (scaOp != 0x01u || saturate)
+                {
+                    value[component].row = -1;
+                }
+                if (scaOp == 0x07u)
+                {
+                    vp_origin_merge(&value[component], &operand[1]);
+                    vp_origin_merge(&value[component], &operand[3]);
+                }
+            }
+            if (!vecResult && dstOut == 0u)
+            {
+                vp_origin_store(state.position, value, scaMask, keepOld);
+            }
+            if (scaDstTemp != 0x3Fu)
+            {
+                vp_origin_store(state.temps[scaDstTemp & 31u], value, scaMask, keepOld);
+            }
+        }
+        if (d3 & 1u)
+        {
+            ended = 1;
+            break;
+        }
+    }
+    if (!ended)
+    {
+        memset(analysis->constants, 0xFF, sizeof(analysis->constants));
+        analysis->indexed = 1;
+        return -1;
+    }
+    /* The rows are known from w's: without that one there is nothing to tell
+     * perspective by. The others have to fit it (z may be w's again, .xyww). */
+    const int rowW = state.position[3].row;
+    int matrix = rowW >= 3 ? rowW - 3 : -1;
+    for (int component = 0; component < 4; component++)
+    {
+        for (u32 word = 0; word < 16; word++)
+        {
+            analysis->constants[word] |= state.position[component].constants[word];
+        }
+        const int row = state.position[component].row;
+        if (matrix >= 0 && row >= 0 && row - component != matrix && !(component == 2 && row == rowW))
+        {
+            matrix = -1;
+        }
+    }
+    analysis->matrix = matrix;
+    analysis->indexed = state.indexed;
+    analysis->exact = state.exact;
+    analysis->flat = state.exact && !state.position[3].varies;
+    if (!state.exact)
+    {
+        memset(analysis->constants, 0xFF, sizeof(analysis->constants));
+    }
+    return instructionCount;
+}

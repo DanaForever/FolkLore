@@ -20,8 +20,20 @@ extern "C"
     void rsx_live_draw_set_repeat_draws(int enabled) { (void)enabled; }
     void rsx_live_draw_set_soft_cutouts(int enabled) { (void)enabled; }
     void rsx_live_draw_set_scene_screen_width(int enabled) { (void)enabled; }
+    void rsx_live_draw_set_dlss(int mode) { (void)mode; }
+    void rsx_live_draw_set_frame_generation(int enabled, uint32_t framesPerSecond)
+    {
+        (void)enabled;
+        (void)framesPerSecond;
+    }
+    void rsx_live_draw_set_frame_limiter(int limiter) { (void)limiter; }
+    int rsx_live_draw_frame_paced(void) { return 0; }
+    void rsx_live_draw_note_limiter(void) {}
     void cellAudio_set_output_mode(int channels) { (void)channels; }
     void rsx_live_draw_set_full_res_effects(int enabled) { (void)enabled; }
+    void rsx_live_draw_set_rtgi(int level) { (void)level; }
+    void rsx_live_draw_set_rtao(int enabled) { (void)enabled; }
+    void rsx_live_draw_set_reconstruction(int enabled) { (void)enabled; }
     void rsx_live_draw_set_anisotropy(uint32_t level) { (void)level; }
     void rsx_live_draw_set_sharpening(uint32_t percent) { (void)percent; }
     void rsx_live_draw_set_hdr(int enabled, uint32_t peakNits, uint32_t paperWhiteNits, uint32_t highlightPercent)
@@ -60,6 +72,10 @@ void engineDepthOfFieldApply()
 }
 
 void engineBloomApply()
+{
+}
+
+void engineCameraApply()
 {
 }
 

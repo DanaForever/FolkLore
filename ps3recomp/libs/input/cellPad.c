@@ -2524,8 +2524,11 @@ void cellPad_poll(void)
  * were fixed.) These used to be redeclared here with a 64-bit address
  * parameter, which conflicts with the header now that it is included. */
 
+extern volatile u64 g_pad_read_ns;   /* cellGcmSys.c: how old a frame's input is */
+extern u64 gcm_perf_now_ns(void);
 s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
 {
+    g_pad_read_ns = gcm_perf_now_ns();
     { static int _once = 0;
       if (!_once++) printf("[cellPad] GetData polling begins (port %u)\n", port_no); }
     if (!s_pad_initialized)
@@ -2691,9 +2694,12 @@ skip_inject: ;
      *   echo 0x4000 > pad.txt    # CROSS
      *   echo 0x0040 4 > pad.txt  # DOWN for 4 polls (menus auto-repeat a
      *                            # long hold; the default is 40)
+     *   echo 0 90 128 0 128 128 > pad.txt  # the left stick up for 90 polls:
+     *                            # lx ly rx ry, 0-255, 128 = centred
      */
     { static int s_pf = -1; static char pf_path[512];
       static unsigned held_mask = 0; static int held_n = 0;
+      static int held_sticks = 0; static int stick[4] = {128, 128, 128, 128};
       if (s_pf < 0) { const char* e = getenv("PAD_FILE");
                       s_pf = (e && *e) ? 1 : 0;
                       if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
@@ -2706,7 +2712,10 @@ skip_inject: ;
                       char* rest;
                       unsigned m = (unsigned)strtoul(buf, &rest, 0);
                       int n = (int)strtol(rest, 0, 0);
-                      if (m) { held_mask = m; held_n = n > 0 ? n : 40;
+                      int lx, ly, rx, ry;
+                      held_sticks = sscanf(buf, "%*s %*d %d %d %d %d", &lx, &ly, &rx, &ry) == 4;
+                      if (held_sticks) { stick[0] = lx; stick[1] = ly; stick[2] = rx; stick[3] = ry; }
+                      if (m || held_sticks) { held_mask = m; held_n = n > 0 ? n : 40;
                                printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
                   }
                   fclose(f);
@@ -2715,7 +2724,11 @@ skip_inject: ;
           }
           if (held_n > 0) { held_n--;
               data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
-              data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
+              data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF);
+              if (held_sticks) {
+                  hs->analog_lx = (u8)stick[0]; hs->analog_ly = (u8)stick[1];
+                  hs->analog_rx = (u8)stick[2]; hs->analog_ry = (u8)stick[3];
+                  hs->connected = 1; } }
       } }
 
     /* Analog sticks */

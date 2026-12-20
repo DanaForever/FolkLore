@@ -165,11 +165,14 @@ static void null_update_mouse_hold(HWND hwnd)
     }
 }
 
+extern void rsx_live_draw_stop_display(void);
+
 static LRESULT CALLBACK null_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case WM_CLOSE:
         s_state.window_closed = 1;
+        rsx_live_draw_stop_display();    /* its thread shows frames in this window */
         DestroyWindow(hwnd);
         return 0;
 
@@ -269,6 +272,7 @@ static LRESULT CALLBACK null_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             if (escapeQuits) {
                 s_state.window_closed = 1;
+                rsx_live_draw_stop_display();
                 DestroyWindow(hwnd);
             }
         }
@@ -530,8 +534,16 @@ int rsx_null_backend_pump_messages(void)
         {
             snprintf(sizeText, sizeof(sizeText), "%ux%u", renderWidth, renderHeight);
         }
+        /* With frame generation: what the display gets as well. */
+        extern int rsx_live_draw_get_frame_generation(const char**, double*);
+        char shownText[48] = "";
+        double shownPerSecond = 0.0;
+        if (rsx_live_draw_get_frame_generation(NULL, &shownPerSecond) && shownPerSecond > 0.0)
+        {
+            snprintf(shownText, sizeof(shownText), " (%.0f shown)", shownPerSecond);
+        }
         char tb[256];
-        snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %s", s_state.title, fps,
+        snprintf(tb, sizeof(tb), "%s | FPS: %.2f%s | draws: %u | %s", s_state.title, fps, shownText,
                  rsx_live_draw_get_last_draws(), sizeText);
         SetWindowTextA(s_state.hwnd, tb);
         s_state.title_frames = s_state.frame_count;

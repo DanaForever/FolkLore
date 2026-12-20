@@ -73,7 +73,8 @@ Invoke-Native {
     & $CMakeExe -S $PortDir -B $buildDir -G Ninja `
         -DCMAKE_BUILD_TYPE=Release `
         -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
-        "-DPS3RECOMP_DIR=$Ps3RecompDir" "-DFOLKLORE_RECOMP_DIR=$recompDir" 2>&1 |
+        "-DPS3RECOMP_DIR=$Ps3RecompDir" "-DFOLKLORE_RECOMP_DIR=$recompDir" `
+        "-DPS3RECOMP_DLSS_SDK=$(Get-DlssSdk)" 2>&1 |
         ForEach-Object { "$_" } | Tee-Object -FilePath $buildLog -Append
 }
 if ($LASTEXITCODE -ne 0)

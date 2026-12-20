@@ -27,6 +27,69 @@ $VsBuildToolsDir = Join-Path $Tools 'VSBuildTools'
 $UnselfExe     = Join-Path $Tools 'unself.exe'
 $DecryptedDir  = Join-Path $Root 'decrypted'
 
+# NVIDIA's DLSS SDK, when the game is built with DLSS: its folder, as given to
+# setup.ps1 -DlssSdk. The SDK is NVIDIA's and not part of this project.
+$DlssSdkFile   = Join-Path $Tools 'dlss_sdk.txt'
+
+function Test-DlssSdk([string]$folder)
+{
+    $needed = 'include\nvsdk_ngx.h', 'include\nvsdk_ngx_helpers_dlssg_d3d.h', 'include\nvsdk_ngx_helpers_dlssd_d3d.h',
+              'lib\Windows_x86_64\x64\nvsdk_ngx_d.lib', 'lib\Windows_x86_64\rel\nvngx_dlss.dll',
+              'lib\Windows_x86_64\rel\nvngx_dlssg.dll', 'lib\Windows_x86_64\rel\nvngx_dlssd.dll'
+    $missing = @($needed | Where-Object { -not (Test-Path -LiteralPath "$folder\$_") })
+    return $missing.Count -eq 0
+}
+
+function Get-DlssSdk
+{
+    # The SDK folder with forward slashes (for CMake), or '' to build without.
+    if (-not (Test-Path -LiteralPath $DlssSdkFile))
+    {
+        return ''
+    }
+    $folder = (Get-Content -LiteralPath $DlssSdkFile -Raw).Trim()
+    if (-not $folder)
+    {
+        return ''
+    }
+    if (-not (Test-DlssSdk $folder))
+    {
+        throw "The DLSS SDK in $folder is gone or older than 310.9. Run setup.ps1 -DlssSdk <its folder> (or -DlssSdk none to build without DLSS)."
+    }
+    return $folder -replace '\\', '/'
+}
+
+# NVIDIA's RTXGI-DDGI SDK, when the game is built with ray traced light: the
+# same, setup.ps1 -RtxgiSdk.
+$RtxgiSdkFile  = Join-Path $Tools 'rtxgi_sdk.txt'
+
+function Test-RtxgiSdk([string]$folder)
+{
+    $needed = 'rtxgi-sdk\include\rtxgi\Common.h', 'rtxgi-sdk\shaders\ddgi\ProbeBlendingCS.hlsl',
+              'rtxgi-sdk\src\ddgi\gfx\DDGIVolume_D3D12.cpp'
+    $missing = @($needed | Where-Object { -not (Test-Path -LiteralPath "$folder\$_") })
+    return $missing.Count -eq 0
+}
+
+function Get-RtxgiSdk
+{
+    # The SDK folder with forward slashes (for CMake), or '' to build without.
+    if (-not (Test-Path -LiteralPath $RtxgiSdkFile))
+    {
+        return ''
+    }
+    $folder = (Get-Content -LiteralPath $RtxgiSdkFile -Raw).Trim()
+    if (-not $folder)
+    {
+        return ''
+    }
+    if (-not (Test-RtxgiSdk $folder))
+    {
+        throw "The RTXGI-DDGI SDK in $folder is gone. Run setup.ps1 -RtxgiSdk <its folder> (or -RtxgiSdk none to build without ray traced light)."
+    }
+    return $folder -replace '\\', '/'
+}
+
 function Get-LicenceFolders([string]$updateFolder)
 {
     # Where a .rap is looked for when decrypting an update's EBOOT.BIN:

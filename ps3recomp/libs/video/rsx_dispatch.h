@@ -122,8 +122,10 @@ struct rsx_dispatch {
 
     int in_begin_end;                 /* between BEGIN_END(prim) and (0)    */
     u32 current_primitive;
-    u32 vp_generation;                /* bumped on every vp[] write: lets the
-                                       * renderer reuse a program's hash  */
+    u32 vp_generation;                /* bumped when a vp[] write CHANGES a
+                                       * word: lets the renderer reuse a
+                                       * program's hash (titles upload the
+                                       * same program again and again)     */
     u32 state_generation;             /* bumped when a register write CHANGES
                                        * a value, apart from the draw packets
                                        * themselves and the transform
@@ -163,6 +165,11 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, 
 
 /* Dispatch one register write. */
 void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg);
+
+/* The same for all data words of one FIFO header, straight from guest memory
+ * (big-endian): what rsx_dispatch_method would do with them one by one.
+ * `increasing`: each word goes to the next method, else all to the same. */
+void rsx_dispatch_burst(rsx_dispatch* rsx, u32 method, int increasing, const u32* words, u32 count);
 
 /* ---- decoded state getters -------------------------------------------- */
 

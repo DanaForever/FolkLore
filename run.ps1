@@ -354,11 +354,19 @@ $env:LD_DRAW_DUMP_EVERY = '100000'
 # ...and the raw vertex/index data of each mesh drawn during a capture
 # (vb_*.bin / ib_*.bin), so broken geometry can be checked byte by byte.
 $env:LD_VB_DUMP = $captureDir
-# ...and the HLSL of every shader pair the renderer builds, named by the
-# pso_key column of draws.csv, so a draw that comes out wrong can be read.
+# ...and the HLSL of every shader pair a capture draws with, named by the
+# pso_key column of draws.csv, so a draw that comes out wrong can be read
+# (keys.txt beside them: further keys that draw with the same pair).
+# LD_HLSL_DUMP=<folder> writes every pair as it is built, which holds up the
+# drawing whenever something new comes into view. Earlier versions of this
+# script set it, and an open PowerShell window keeps it.
 $hlslDir = Join-Path $captureDir 'hlsl'
 New-Item -ItemType Directory -Force -Path $hlslDir | Out-Null
-$env:LD_HLSL_DUMP = $hlslDir
+$env:LD_CAPTURE_HLSL = $hlslDir
+if ($env:LD_HLSL_DUMP -like '*\capture-*\hlsl')
+{
+    Remove-Item Env:LD_HLSL_DUMP
+}
 # Draw probe (LD_PROBE_PSO=<pso keys> / LD_PROBE_AB, patches/0043): off now
 # that the capture beam draws (STATUS.md #54) -- it hashes every draw's
 # shaders an extra time. Set LD_PROBE_PSO here to follow a broken effect.

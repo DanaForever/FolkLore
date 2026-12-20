@@ -1449,10 +1449,13 @@ int rsx_fp_apply_cutout_lod(char* hlsl, u32 out_size)
  * (rsx_fp_apply_cutout_lod; 0 when that is not known), puts it back: alpha
  * scaled up by a tenth per level and the coverage ramp widened by 0.4 per
  * level, so a distant cut-out keeps about the share of each pixel it really
- * covers. Both factors from a simulation of thin blades against 36-sample
+ * covers. `options` (a float3 in HLSL; zeros for none): x and y move the
+ * pattern, a different way every frame for a renderer that gathers several
+ * frames into one, and z is added to the mip level, the bias of the sampler
+ * beyond the game's. Both factors from a simulation of thin blades against 36-sample
  * coverage: at 2.5-8 texels per pixel the hard test kept none of the 10%
  * true coverage; these keep 8-14% with half the error. */
-static int fp_apply_alpha_coverage(char* hlsl, u32 out_size, u32 func, const char* refText)
+static int fp_apply_alpha_coverage(char* hlsl, u32 out_size, u32 func, const char* refText, const char* options)
 {
     if (!hlsl || out_size == 0 || !refText)
     {
@@ -1493,17 +1496,18 @@ static int fp_apply_alpha_coverage(char* hlsl, u32 out_size, u32 func, const cha
         "    {\n"
         "        static const float _rsx_pattern[16] = { 0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0,\n"
         "                                                3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0 };\n"
-        "        const float _rsx_level = min(_rsx_cut_lod, 4.0);\n"
+        "        const float3 _rsx_cut_options = %s;\n"
+        "        const float _rsx_level = clamp(_rsx_cut_lod + _rsx_cut_options.z, 0.0, 4.0);\n"
         "        const float _rsx_alpha = %s.a * (1.0 + 0.1 * _rsx_level);\n"
         "        const float _rsx_alpha_width = max(max(fwidth(_rsx_alpha), 0.004), 0.4 * _rsx_level);\n"
         "        const float _rsx_coverage = saturate((_rsx_alpha - _rsx_alpha_ref) / _rsx_alpha_width + 0.5);\n"
-        "        const uint2 _rsx_cell = uint2((input).position.xy) & 3u;\n"
+        "        const uint2 _rsx_cell = uint2((input).position.xy + _rsx_cut_options.xy) & 3u;\n"
         "        const float _rsx_threshold = (_rsx_pattern[_rsx_cell.y * 4u + _rsx_cell.x] + 0.5) / 16.0;\n"
         "        const bool _rsx_soft = _rsx_alpha_ref > 0.1 && _rsx_alpha_ref < 0.9;\n"
         "        if (_rsx_soft ? !(_rsx_coverage > _rsx_threshold) : !(%s)) discard;\n"
         "    }\n"
         "    return _rsx_out;\n}\n",
-        multipleTargets ? "PSOutput" : "float4", output, refText, alphaSource, pass);
+        multipleTargets ? "PSOutput" : "float4", output, refText, options, alphaSource, pass);
     if (length < 0 || (u32)length >= sizeof(suffix))
     {
         return -1;
@@ -1521,12 +1525,12 @@ int rsx_fp_apply_alpha_coverage(char* hlsl, u32 out_size, u32 func, float ref)
 {
     char refText[32];
     snprintf(refText, sizeof(refText), "%.9g", (double)ref);
-    return fp_apply_alpha_coverage(hlsl, out_size, func, refText);
+    return fp_apply_alpha_coverage(hlsl, out_size, func, refText, "float3(0.0, 0.0, 0.0)");
 }
 
 int rsx_fp_apply_alpha_coverage_buffered(char* hlsl, u32 out_size, u32 func)
 {
-    return fp_apply_alpha_coverage(hlsl, out_size, func, "fp_alpha.x");
+    return fp_apply_alpha_coverage(hlsl, out_size, func, "fp_alpha.x", "fp_alpha.yzw");
 }
 
 /* --- kept from this tree when adopting the newer decompiler ---------------

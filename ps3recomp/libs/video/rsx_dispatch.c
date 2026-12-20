@@ -379,7 +379,7 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
         const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
         u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
         const u32 pos = *load * 4 + lane;
-        if (pos < RSX_DSP_VP_WORDS)
+        if (pos < RSX_DSP_VP_WORDS && rsx->vp[pos] != arg)
         {
             rsx->vp[pos] = arg;
             rsx->vp_generation++;
@@ -484,6 +484,166 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
 
     default:
         break;
+    }
+}
+
+/* ---- whole headers ------------------------------------------------------ */
+
+/* A frame is tens of thousands of command words, and nearly all of them are
+ * vertex constants and plain registers. rsx_dispatch_method asks a dozen
+ * questions about each word; here they are answered once for each method, and
+ * the constants of a header go over in one piece. That headers are worth
+ * taking whole was learnt from the inFAMOUS 2 port's engine, which comes from
+ * the same toolkit (github.com/SamiEnazi/infamous2-port, MIT). */
+enum {
+    DSP_WORD_STATE,                   /* a register that counts as state */
+    DSP_WORD_QUIET,                   /* a register that does not (see state_generation) */
+    DSP_WORD_CONSTANT,
+    DSP_WORD_PROGRAM,
+    DSP_WORD_INLINE,
+    DSP_WORD_OTHER                    /* rsx_dispatch_method's */
+};
+
+#define DSP_BURST_LIMIT 0x2000u       /* the methods of one subchannel */
+
+static u8 s_word_kinds[DSP_BURST_LIMIT >> 2];
+static int s_burst_ready;             /* 1: the table is made; -1: RSX_CONST_LOG wants to see every word */
+
+static u8 dsp_word_kind(u32 method)
+{
+    if (method >= M_VP_UPLOAD_CONST && method < M_VP_UPLOAD_CONST + 32 * 4)
+    {
+        return DSP_WORD_CONSTANT;
+    }
+    if (method >= M_VP_UPLOAD_INST && method < M_VP_UPLOAD_INST + 32 * 4)
+    {
+        return DSP_WORD_PROGRAM;
+    }
+    /* The packed forms of a constant attribute (vtx_const_fold), and the two
+     * writes that complete a register-fed vertex. */
+    if ((method >= 0x0A80 && method < 0x0B00) || (method >= 0x1500 && method < 0x1600) ||
+        (method >= 0x1880 && method < 0x1A00) || (method >= 0x1E40 && method < 0x1E80) || method == 0x1C0C)
+    {
+        return DSP_WORD_OTHER;
+    }
+    switch (method)
+    {
+    case M_INLINE_ARRAY:
+        return DSP_WORD_INLINE;
+    case M_VP_UPLOAD_CONST_ID:
+    case M_VP_UPLOAD_FROM_ID:
+        return DSP_WORD_QUIET;
+    case M_CLEAR_BUFFERS:
+    case M_VERTEX_BEGIN_END:
+    case M_VB_VERTEX_BATCH:
+    case M_VB_INDEX_BATCH:
+        return DSP_WORD_OTHER;
+    default:
+        return DSP_WORD_STATE;
+    }
+}
+
+static u32 dsp_word(const u32* word)
+{
+    const u8* bytes = (const u8*)word;
+    return ((u32)bytes[0] << 24) | ((u32)bytes[1] << 16) | ((u32)bytes[2] << 8) | bytes[3];
+}
+
+/* `count` words from `method` on, all inside the constant window. The load
+ * pointer does not move meanwhile: it is a register outside the window. */
+static void dsp_constant_words(rsx_dispatch* rsx, u32 method, const u32* words, u32 count)
+{
+    const u32 first = method >> 2;
+    const u64 from = (u64)rsx->regs[M_VP_UPLOAD_CONST_ID >> 2] * 4u + ((method - M_VP_UPLOAD_CONST) >> 2);
+    u32* const registers = &rsx->regs[first];
+    u32* const seen = &rsx->seen[first];
+    for (u32 index = 0; index < count; index++)
+    {
+        registers[index] = dsp_word(&words[index]);
+    }
+    for (u32 index = 0; index < count; index++)
+    {
+        seen[index]++;
+    }
+    const u64 limit = RSX_DSP_NUM_CONSTANTS * 4u;
+    if (from < limit)
+    {
+        const u32 room = (u32)(limit - from);
+        memcpy(&rsx->constants[0][0] + from, registers, (size_t)(count < room ? count : room) * sizeof(u32));
+    }
+}
+
+/* The same for the program window, whose load pointer goes on with every
+ * fourth word. */
+static void dsp_program_words(rsx_dispatch* rsx, u32 method, const u32* words, u32 count)
+{
+    u32* const load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
+    for (u32 index = 0; index < count; index++)
+    {
+        const u32 arg = dsp_word(&words[index]);
+        const u32 lane = (((method - M_VP_UPLOAD_INST) >> 2) + index) & 3u;
+        const u32 pos = *load * 4u + lane;
+        rsx->regs[(method >> 2) + index] = arg;
+        rsx->seen[(method >> 2) + index]++;
+        if (pos < RSX_DSP_VP_WORDS && rsx->vp[pos] != arg)
+        {
+            rsx->vp[pos] = arg;
+            rsx->vp_generation++;
+        }
+        *load += lane == 3u;
+    }
+}
+
+void rsx_dispatch_burst(rsx_dispatch* rsx, u32 method, int increasing, const u32* words, u32 count)
+{
+    if (!s_burst_ready)
+    {
+        for (u32 index = 0; index < DSP_BURST_LIMIT >> 2; index++)
+        {
+            s_word_kinds[index] = dsp_word_kind(index << 2);
+        }
+        s_burst_ready = getenv("RSX_CONST_LOG") ? -1 : 1;
+    }
+    method &= 0xFFFFC;
+    const int whole = s_burst_ready > 0 && method < DSP_BURST_LIMIT;
+    for (u32 index = 0; index < count;)
+    {
+        const u32 at = increasing ? method + index * 4u : method;
+        const u32 kind = whole && at < DSP_BURST_LIMIT ? s_word_kinds[at >> 2] : DSP_WORD_OTHER;
+        if (kind <= DSP_WORD_QUIET)
+        {
+            const u32 arg = dsp_word(&words[index++]);
+            rsx->state_generation += kind == DSP_WORD_STATE && rsx->regs[at >> 2] != arg;
+            rsx->regs[at >> 2] = arg;
+            rsx->seen[at >> 2]++;
+            continue;
+        }
+        if (kind <= DSP_WORD_PROGRAM && increasing)
+        {
+            const u32 end = (kind == DSP_WORD_CONSTANT ? M_VP_UPLOAD_CONST : M_VP_UPLOAD_INST) + 32 * 4;
+            const u32 left = count - index;
+            const u32 run = left < (end - at) >> 2 ? left : (end - at) >> 2;
+            if (kind == DSP_WORD_CONSTANT)
+            {
+                dsp_constant_words(rsx, at, words + index, run);
+            }
+            else
+            {
+                dsp_program_words(rsx, at, words + index, run);
+            }
+            index += run;
+            continue;
+        }
+        if (kind == DSP_WORD_INLINE && !increasing && rsx->inline_len + (count - index) * 4u <= RSX_DSP_INLINE_MAX_BYTES)
+        {
+            /* Vertices in the pushbuffer stay in guest byte order. */
+            memcpy(rsx->inline_data + rsx->inline_len, words + index, (size_t)(count - index) * 4u);
+            rsx->inline_len += (count - index) * 4u;
+            rsx->regs[at >> 2] = dsp_word(&words[count - 1u]);
+            rsx->seen[at >> 2] += count - index;
+            return;
+        }
+        rsx_dispatch_method(rsx, at, dsp_word(&words[index++]));
     }
 }
 

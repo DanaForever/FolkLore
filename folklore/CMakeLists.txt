@@ -181,6 +181,20 @@ else()
     target_link_libraries(folklore PRIVATE SDL2::SDL2 Threads::Threads ${CMAKE_DL_LIBS} m)
 endif()
 
+# DLSS: the runtime was built with NVIDIA's SDK (setup.ps1 -DlssSdk). Its
+# import library is linked here and its DLLs go beside the game (nvngx_dlssg.dll
+# is frame generation, nvngx_dlssd.dll Ray Reconstruction).
+set(PS3RECOMP_DLSS_SDK "" CACHE PATH "NVIDIA DLSS SDK the runtime was built with (empty: none)")
+if(WIN32 AND PS3RECOMP_DLSS_SDK)
+    target_link_libraries(folklore PRIVATE "${PS3RECOMP_DLSS_SDK}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib" advapi32
+        user32 shell32)
+    add_custom_command(TARGET folklore POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${PS3RECOMP_DLSS_SDK}/lib/Windows_x86_64/rel/nvngx_dlss.dll"
+        "${PS3RECOMP_DLSS_SDK}/lib/Windows_x86_64/rel/nvngx_dlssg.dll"
+        "${PS3RECOMP_DLSS_SDK}/lib/Windows_x86_64/rel/nvngx_dlssd.dll" "$<TARGET_FILE_DIR:folklore>")
+    message(STATUS "DLSS: ${PS3RECOMP_DLSS_SDK}")
+endif()
+
 # FolkloreLauncher.exe (src/launcher): the game's folders, DLC and settings
 # in one window, then Play starts folklore.exe beside it. It shares the
 # settings, folder checks and DLC importer with the game (src/engine), and

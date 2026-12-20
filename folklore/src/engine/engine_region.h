@@ -44,6 +44,13 @@
 #define FOLKLORE_RELEASE_NAME "North American"
 #endif
 
+/* Whether engine_camera.cpp knows where this release keeps its camera. */
+#if FOLKLORE_GAME_VERSION == 100 && !defined(FOLKLORE_REGION_EU)
+#define FOLKLORE_CAMERA_KNOWN 1
+#else
+#define FOLKLORE_CAMERA_KNOWN 0
+#endif
+
 /* A 1.10 build runs the update's EBOOT (installed in RPCS3's or a PS3's
  * dev_hdd0\game\<title id>) on top of the disc's data. */
 #if FOLKLORE_GAME_VERSION == 110

@@ -74,6 +74,28 @@ endif()
 # to a stub wherever the shader tools are absent, so it is part of the
 # library everywhere. See the "Guest shaders on Metal" section below.
 list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_msl.cpp")
+# NVIDIA DLSS for the live D3D12 renderer. C++ too (NGX's headers are), and
+# a stub without the SDK, which is NVIDIA's and not part of this repository:
+#   -DPS3RECOMP_DLSS_SDK=<folder with include/nvsdk_ngx.h>
+# The title then also links lib/Windows_x86_64/x64/nvsdk_ngx_d.lib and keeps
+# nvngx_dlss.dll beside its executable.
+set(PS3RECOMP_DLSS_SDK "" CACHE PATH "NVIDIA DLSS SDK (empty: build without DLSS)")
+list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_dlss.cpp")
+# NVIDIA Reflex, the frame limiter that goes with DLSS frame generation. Needs
+# nothing to build: the driver has it.
+list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_reflex.cpp")
+# Ray traced global illumination for the live D3D12 renderer, with the probe
+# volumes of NVIDIA RTXGI (DDGI 1.3.7). A stub without that SDK, which is
+# NVIDIA's and not part of this repository:
+#   -DPS3RECOMP_RTXGI_SDK=<folder with rtxgi-sdk/include/rtxgi/Common.h>
+set(PS3RECOMP_RTXGI_SDK "" CACHE PATH "NVIDIA RTXGI-DDGI (empty: build without ray traced light)")
+list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi.cpp")
+if(WIN32 AND PS3RECOMP_RTXGI_SDK)
+    list(APPEND HLE_SOURCES
+        "${PS3RECOMP_RTXGI_SDK}/rtxgi-sdk/src/Math.cpp"
+        "${PS3RECOMP_RTXGI_SDK}/rtxgi-sdk/src/ddgi/DDGIVolume.cpp"
+        "${PS3RECOMP_RTXGI_SDK}/rtxgi-sdk/src/ddgi/gfx/DDGIVolume_D3D12.cpp")
+endif()
 # cellAtrac decodes with FFmpeg's ATRAC3plus decoder as extracted by PPSSPP
 # (LGPL-2.1, kept separate in third_party/at3_standalone -- see its README).
 file(GLOB AT3_SOURCES "third_party/at3_standalone/*.cpp")
@@ -182,6 +204,77 @@ if(PS3RECOMP_RSX_VULKAN)
     target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_RSX_VULKAN)
     target_link_libraries(ps3recomp_runtime PUBLIC ${CMAKE_DL_LIBS})
     message(STATUS "  Vulkan:       RSX backend enabled (rsx_vulkan_backend.c, headers in ${PS3RECOMP_VULKAN_INCLUDE_DIR})")
+endif()
+
+if(WIN32 AND PS3RECOMP_DLSS_SDK)
+    if(NOT EXISTS "${PS3RECOMP_DLSS_SDK}/include/nvsdk_ngx.h")
+        message(FATAL_ERROR "PS3RECOMP_DLSS_SDK: no include/nvsdk_ngx.h in ${PS3RECOMP_DLSS_SDK}")
+    endif()
+    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_dlss.cpp" PROPERTIES
+        INCLUDE_DIRECTORIES "${PS3RECOMP_DLSS_SDK}/include"
+        COMPILE_DEFINITIONS RSX_HAVE_DLSS_SDK)
+    message(STATUS "  DLSS:         ${PS3RECOMP_DLSS_SDK}")
+endif()
+
+if(WIN32 AND PS3RECOMP_RTXGI_SDK)
+    set(RTXGI_DIR "${PS3RECOMP_RTXGI_SDK}/rtxgi-sdk")
+    if(NOT EXISTS "${RTXGI_DIR}/include/rtxgi/Common.h")
+        message(FATAL_ERROR "PS3RECOMP_RTXGI_SDK: no rtxgi-sdk/include/rtxgi/Common.h in ${PS3RECOMP_RTXGI_SDK}")
+    endif()
+    # Its shaders and ours need shader model 6.5, so dxc compiles them now
+    # rather than d3dcompiler at run time. dxc comes with the Windows SDK.
+    if(NOT PS3RECOMP_DXC OR NOT EXISTS "${PS3RECOMP_DXC}")
+        file(GLOB RTGI_DXC_FOUND "$ENV{ProgramFiles\(x86\)}/Windows Kits/10/bin/10.*/x64/dxc.exe")
+        if(NOT RTGI_DXC_FOUND)
+            message(FATAL_ERROR "PS3RECOMP_RTXGI_SDK needs dxc.exe of the Windows SDK; none was found. Give it with -DPS3RECOMP_DXC=<path>")
+        endif()
+        list(SORT RTGI_DXC_FOUND COMPARE NATURAL ORDER DESCENDING)
+        list(GET RTGI_DXC_FOUND 0 RTGI_DXC_NEWEST)
+        set(PS3RECOMP_DXC "${RTGI_DXC_NEWEST}" CACHE FILEPATH "dxc.exe of the Windows SDK" FORCE)
+    endif()
+    set(RTGI_RAYS 256)                  # a probe's rays each frame
+    set(RTGI_OUT "${CMAKE_CURRENT_BINARY_DIR}/rtgi")
+    file(MAKE_DIRECTORY "${RTGI_OUT}")
+    set(RTGI_COMMON -D HLSL=1 -D RTXGI_COORDINATE_SYSTEM=2 -D RTXGI_DDGI_RESOURCE_MANAGEMENT=1
+        -D RTXGI_DDGI_SHADER_REFLECTION=0 -D RTXGI_DDGI_BINDLESS_RESOURCES=0 -D RTXGI_DDGI_DEBUG_PROBE_INDEXING=0
+        -D RTXGI_DDGI_DEBUG_OCTAHEDRAL_INDEXING=0 -D RTXGI_DDGI_DEBUG_BORDER_COPY_INDEXING=0)
+    set(RTGI_BLEND -D RTXGI_DDGI_BLEND_SHARED_MEMORY=1 -D RTXGI_DDGI_BLEND_SCROLL_SHARED_MEMORY=0
+        -D RTXGI_DDGI_BLEND_RAYS_PER_PROBE=${RTGI_RAYS})
+    set(RTGI_REDUCE -D RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS=6 -D RTXGI_DDGI_WAVE_LANE_COUNT=32)
+    set(RTGI_HEADERS "")
+    function(rtgi_shader name source entry)
+        add_custom_command(OUTPUT "${RTGI_OUT}/rtgi_${name}.h"
+            COMMAND "${PS3RECOMP_DXC}" -nologo -T cs_6_5 -E ${entry} -O3 -Qstrip_debug -Qstrip_reflect ${RTGI_COMMON} ${ARGN}
+                -I "${RTXGI_DIR}/shaders" -Fh "${RTGI_OUT}/rtgi_${name}.h" -Vn g_rtgi_${name} "${source}"
+            DEPENDS "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_shared.hlsli"
+                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_rays.hlsli"
+            VERBATIM)
+        set(RTGI_HEADERS "${RTGI_HEADERS};${RTGI_OUT}/rtgi_${name}.h" PARENT_SCOPE)
+    endfunction()
+    set(RTGI_THEIRS "${RTXGI_DIR}/shaders/ddgi")
+    rtgi_shader(blend_irradiance "${RTGI_THEIRS}/ProbeBlendingCS.hlsl" DDGIProbeBlendingCS ${RTGI_BLEND}
+        -D RTXGI_DDGI_BLEND_RADIANCE=1 -D RTXGI_DDGI_PROBE_NUM_TEXELS=8 -D RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS=6)
+    rtgi_shader(blend_distance "${RTGI_THEIRS}/ProbeBlendingCS.hlsl" DDGIProbeBlendingCS ${RTGI_BLEND}
+        -D RTXGI_DDGI_BLEND_RADIANCE=0 -D RTXGI_DDGI_PROBE_NUM_TEXELS=16 -D RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS=14)
+    rtgi_shader(relocate "${RTGI_THEIRS}/ProbeRelocationCS.hlsl" DDGIProbeRelocationCS)
+    rtgi_shader(relocate_reset "${RTGI_THEIRS}/ProbeRelocationCS.hlsl" DDGIProbeRelocationResetCS)
+    rtgi_shader(classify "${RTGI_THEIRS}/ProbeClassificationCS.hlsl" DDGIProbeClassificationCS)
+    rtgi_shader(classify_reset "${RTGI_THEIRS}/ProbeClassificationCS.hlsl" DDGIProbeClassificationResetCS)
+    rtgi_shader(reduce "${RTGI_THEIRS}/ReductionCS.hlsl" DDGIReductionCS ${RTGI_REDUCE})
+    rtgi_shader(reduce_more "${RTGI_THEIRS}/ReductionCS.hlsl" DDGIExtraReductionCS ${RTGI_REDUCE})
+    rtgi_shader(trace "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_trace.hlsl" main)
+    rtgi_shader(cells "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_cells.hlsl" main)
+    rtgi_shader(light "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_light.hlsl" main)
+    rtgi_shader(occlude "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_occlude.hlsl" main)
+    set(RTGI_SOURCES "${RTXGI_DIR}/src/Math.cpp" "${RTXGI_DIR}/src/ddgi/DDGIVolume.cpp"
+        "${RTXGI_DIR}/src/ddgi/gfx/DDGIVolume_D3D12.cpp")
+    set_source_files_properties(${RTGI_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")  # upstream code
+    set_source_files_properties(${RTGI_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi.cpp" PROPERTIES
+        INCLUDE_DIRECTORIES "${RTXGI_DIR}/include;${RTGI_OUT}"
+        COMPILE_DEFINITIONS "RSX_HAVE_RTXGI_SDK;RTXGI_DDGI_RESOURCE_MANAGEMENT=1;RTXGI_COORDINATE_SYSTEM=2;RTGI_RAYS=${RTGI_RAYS}")
+    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi.cpp" PROPERTIES
+        OBJECT_DEPENDS "${RTGI_HEADERS}")
+    message(STATUS "  Ray tracing:  ${PS3RECOMP_RTXGI_SDK}, ${PS3RECOMP_DXC}")
 endif()
 
 # cellVdec decodes H.264 / MPEG-2 through FFmpeg when this is on. libavcodec

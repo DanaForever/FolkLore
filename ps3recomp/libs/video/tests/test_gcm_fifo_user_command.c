@@ -17,6 +17,7 @@
 #include <stdlib.h>
 uint8_t* vm_base;
 uint32_t ppu_vm_size;
+int vm_inline_ok;
 int g_resv_store_active;
 uint32_t g_ww_lo, g_ww_hi;
 void ppu_resv_break_store(uint64_t ea) { (void)ea; }
@@ -37,13 +38,22 @@ int  rsx_process_method(rsx_state* state, u32 method, u32 data) { (void)state; (
 int  rsx_draw_engine_enabled(void) { return 0; }
 void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
 void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+void rsx_draw_engine_set_display_buffer(u32 i, u32 l, u32 o, u32 p, u32 w, u32 h)
+{ (void)i; (void)l; (void)o; (void)p; (void)w; (void)h; }
+int  cellVdec_open_count(void) { return 0; }
 void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
 void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
 int  rsx_live_draw_enabled(void) { return 0; }
 void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+void rsx_live_draw_burst(u32 method, int increasing, const u32* words, u32 count)
+{ (void)method; (void)increasing; (void)words; (void)count; }
+int  rsx_live_draw_running(void) { return 0; }
 int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
 { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
 void rsx_live_draw_note_resolve(u32 a, u32 b, u32 c, u32 d) { (void)a; (void)b; (void)c; (void)d; }
+void rsx_live_draw_frame_ready(u32 flip) { (void)flip; }
+void rsx_live_draw_frame_starts(u32 flip) { (void)flip; }
+int  rsx_live_draw_flip_paced(u32 flip) { (void)flip; return 0; }
 int  rsx_live_draw_resolve_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h,
                                 u32 i, u32 j, u32 k, u32 l)
 { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)j; (void)k; (void)l; return 0; }

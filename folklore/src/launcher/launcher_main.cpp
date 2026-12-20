@@ -1254,8 +1254,6 @@ namespace
                                         "%d nits");
         }
 
-        ImGui::SetNextItemWidth(sliderWidth);
-        changed |= ImGui::SliderInt("Highlights", &settings.hdrHighlights, 0, 100, "%d%%");
         if (!displays.anyHdr)
         {
             ImGui::PushStyleColor(ImGuiCol_Text, kWarning);
@@ -1263,10 +1261,10 @@ namespace
                                "Display, or the picture looks washed out.");
             ImGui::PopStyleColor();
         }
-        note("The game draws in 8-bit colour, so HDR here stretches its highlights (sun, sky, glowing Ids and "
-             "magic) towards your display's peak. Everything else, the HUD and menus included, stays at paper "
-             "white, which by default is the brightness Windows shows SDR games at, so the picture matches HDR "
-             "off. Highlights at 0% is that same picture. Also in the engine menu, live.");
+        note("The scene, effects and bloom are drawn in FP16 instead of the PS3's 8-bit colour, so light above "
+             "white is kept, and tone mapped (RenoDX's PsychoV) to your display's peak. Paper white sets the "
+             "brightness of everything, the HUD and menus included; by default it is the brightness Windows "
+             "shows SDR games at.");
         return changed;
     }
 
@@ -1281,6 +1279,11 @@ namespace
             settings.renderScale = scaleIndex + 1;
             changed = true;
         }
+        changed |= enumChoice("DLSS (NVIDIA RTX cards)", &settings.dlss,
+                              {"Off", "DLAA", "Quality", "Balanced", "Performance", "Ultra Performance"});
+        note("The 3D scene is drawn smaller than the render resolution (DLAA: at it) and rebuilt from several frames, "
+             "with the anti-aliasing done; menus and the HUD stay sharp. Scene at screen width and Anti-aliasing "
+             "below are then only used for the comic pages, which are drawn without it.");
         changed |= ImGui::Checkbox("Scene at screen width (faster at 2x and 3x)", &settings.sceneScreenWidth);
         note("The game draws its 3D scene twice as wide as the screen, the PS3's anti-aliasing. At 2x and 3x "
              "that doubles the graphics card's work for little gain; this draws it at the screen's width.");
@@ -1324,7 +1327,13 @@ namespace
         changed |= enumChoice("Id souls", &settings.idSouls,
                               {"Original (static)", "Smooth (soft shimmer)", "Clear (no pattern)"});
         changed |= enumChoice("Shadows", &settings.shadows, {"Original (hard)", "Soft", "Softer"});
-        changed |= enumChoice("Ambient occlusion", &settings.ambientOcclusion, {"Off", "Subtle", "Strong"});
+        changed |= enumChoice("Ambient occlusion", &settings.ambientOcclusion, {"Off", "Subtle", "Strong", "XeGTAO (Intel's)", "Ray traced (RTX cards)"});
+        changed |= enumChoice("Ray traced light (RTX cards)", &settings.rayTracing,
+                              {"Off", "Global illumination (NVIDIA RTXGI)", "Global illumination and shadows"});
+        changed |= ImGui::Checkbox("DLSS Ray Reconstruction (RTX cards)", &settings.rayReconstruction);
+        note("For the ray traced light: every pixel sends rays of its own and DLSS takes out the noise. Finer light and "
+             "softer shadows, also under grass and around small things; the ambient occlusion comes with it. Needs DLSS "
+             "and Ray traced light. With DLSS at Quality it takes about as long as DLAA does without it.");
         changed |= ImGui::Checkbox("Soft-edged foliage (smooth grass, leaves and fences, no shimmer)",
                                    &settings.softCutouts);
         changed |= ImGui::Checkbox("Full-resolution effects (sharp water reflections)", &settings.fullResEffects);
@@ -1347,6 +1356,30 @@ namespace
         if (settings.frameRateCap != FrameRateCap::Original)
         {
             note("Above 30 fps is experimental: the game was built for 30.");
+        }
+        changed |= ImGui::Checkbox("DLSS frame generation (RTX 40 and 50 cards)", &settings.frameGeneration);
+        note("DLSS makes a picture between every two frames, so a 120 Hz display shows 60 fps as 120 (a 60 Hz one has "
+             "room for that at 30 fps only). It needs DLSS on (Graphics page; DLAA is fine). NVIDIA Reflex is the frame "
+             "limiter then.");
+        changed |= enumChoice("Frame limiter", &settings.frameLimiter,
+                              {"Built-in (the game's own)", "NVIDIA Reflex", "NVIDIA Reflex 2 (with frame warp)"});
+        if (settings.frameLimiter == EngineSettings::FrameLimiter::BuiltIn && settings.frameGeneration)
+        {
+            note("Frame generation works with Reflex, whatever is chosen here.");
+        }
+        else if (settings.frameLimiter == EngineSettings::FrameLimiter::Reflex)
+        {
+            note("The game waits before it reads the controller, instead of finished frames waiting for the display.");
+        }
+        else if (settings.frameLimiter == EngineSettings::FrameLimiter::ReflexWarp)
+        {
+#if FOLKLORE_CAMERA_KNOWN
+            note("Reflex, and every finished picture is turned towards where the camera is when you see it, which makes "
+                 "up for most of the delay. Works where the right stick turns the camera, in the Netherworld. Needs DLSS "
+                 "on (Graphics page; DLAA is fine).");
+#else
+            note("The frame warp works in the North American version 1.00 only. Here this is Reflex alone.");
+#endif
         }
         changed |= ImGui::Checkbox("Precise frame limiter (wake every 1 ms instead of 10 ms)",
                                    &settings.fineLimiterSleep);

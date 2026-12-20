@@ -31,6 +31,10 @@ void ppu_resv_register(void* ctx) { (void)ctx; }
  * takes vm_base != 0 as the other way to be ready). */
 uint32_t ppu_vm_size = 0;
 
+/* ppu_loader.cpp - whether guest memory may be read directly. With 0 the FIFO
+ * walk takes every word the general way (gcm_fifo_fast in cellGcmSys.c). */
+int vm_inline_ok = 0;
+
 /* ppu_loader.cpp - out-of-line big-endian guest stores. */
 void vm_write8(uint64_t addr, uint8_t v)
 {
