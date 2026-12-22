@@ -43,6 +43,11 @@ u32 rsx_fp_read_word(const u8* p);
 u32 rsx_fp_sanitize_constant_word(u32 w);
 extern unsigned long long g_rsx_fp_nonfinite_constants;
 
+/* Whether TEX8 and TEX9 may be read: the texts then declare `float4 tc8:TEXCOORD8;
+ * float4 tc9:TEXCOORD9;` behind the other inputs, and the vertex shader has to
+ * hand them over (o[15] and o[6]). Off at first: zeros. */
+void rsx_fp_deliver_more_coordinates(int on);
+
 /* Decompile an NV40 fragment program into an HLSL pixel shader.
  *
  *   ucode     : pointer to the fragment-program bytecode in guest memory

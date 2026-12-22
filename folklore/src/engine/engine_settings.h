@@ -232,6 +232,11 @@ struct EngineSettings
      * out the noise, in place of the light the probes have for a whole area.
      * Applies at once. */
     bool rayReconstruction = false;
+    /* Reflections by rays (rsx_live_draw_set_reflections): water, wet stone and
+     * crystals mirror the people and things that are there, not only the painted
+     * panorama the game has for them. Only where the ray traced light or the
+     * ray traced ambient occlusion has taken the scene in. Applies at once. */
+    bool rayTracedReflections = true;
     /* Shadows: the characters' stencil shadows with the game's hard edges,
      * or with soft ones (the shadow's mask blurred, 0.5 or 1 screen pixel
      * per tap; patches/0064). Contact: for RTX cards, the edge sharp where a

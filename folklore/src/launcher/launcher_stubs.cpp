@@ -34,6 +34,7 @@ extern "C"
     void rsx_live_draw_set_rtgi(int level) { (void)level; }
     void rsx_live_draw_set_rtao(int enabled) { (void)enabled; }
     void rsx_live_draw_set_reconstruction(int enabled) { (void)enabled; }
+    void rsx_live_draw_set_reflections(int enabled) { (void)enabled; }
     void rsx_live_draw_set_anisotropy(uint32_t level) { (void)level; }
     void rsx_live_draw_set_sharpening(uint32_t percent) { (void)percent; }
     void rsx_live_draw_set_hdr(int enabled, uint32_t peakNits, uint32_t paperWhiteNits, uint32_t highlightPercent)

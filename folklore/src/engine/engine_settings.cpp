@@ -401,6 +401,10 @@ void engineSettingsLoad()
         {
             settingsInstance.rayReconstruction = parseBool(value);
         }
+        else if (std::strcmp(key, "ray_traced_reflections") == 0)
+        {
+            settingsInstance.rayTracedReflections = parseBool(value);
+        }
         else if (std::strcmp(key, "depth_of_field") == 0)
         {
             settingsInstance.depthOfField = std::strcmp(value, "original") == 0
@@ -644,6 +648,8 @@ void engineSettingsSave()
                                                                                                : "off");
     std::fprintf(file, "# DLSS Ray Reconstruction: rays from every pixel for that light, with DLSS on (dlss = quality goes well with it)\n");
     std::fprintf(file, "ray_reconstruction = %d\n", current.rayReconstruction ? 1 : 0);
+    std::fprintf(file, "# water and other mirrors show what is really there, by rays; with ray_tracing or ambient_occlusion = raytraced\n");
+    std::fprintf(file, "ray_traced_reflections = %d\n", current.rayTracedReflections ? 1 : 0);
     std::fprintf(file, "physics_frame_step = %d\n", current.physicsFrameStep ? 1 : 0);
     std::fprintf(file, "# cheat, North American 1.00 only: Ellen's Cloak of Twilight shortens MC recovery like the Cloak of the Midnight Sun\n");
     std::fprintf(file, "twilight_mc_recovery = %d\n", current.twilightMcRecovery ? 1 : 0);
@@ -711,6 +717,7 @@ extern "C"
     void rsx_live_draw_set_rtgi(int level);
     void rsx_live_draw_set_rtao(int enabled);
     void rsx_live_draw_set_reconstruction(int enabled);
+    void rsx_live_draw_set_reflections(int enabled);
     void rsx_live_draw_set_sharpening(uint32_t percent);
     void rsx_live_draw_set_hdr(int enabled, uint32_t peakNits, uint32_t paperWhiteNits, uint32_t highlightPercent);
     void rsx_live_draw_set_texture_pack(const char* folder);
@@ -774,6 +781,7 @@ void engineSettingsApplyGraphics()
     rsx_live_draw_set_rtgi((int)current.rayTracing);
     rsx_live_draw_set_rtao(current.ambientOcclusion == EngineSettings::AmbientOcclusion::RayTraced ? 1 : 0);
     rsx_live_draw_set_reconstruction(current.rayReconstruction ? 1 : 0);
+    rsx_live_draw_set_reflections(current.rayTracedReflections ? 1 : 0);
     rsx_live_draw_set_anisotropy((uint32_t)current.anisotropy);
     static const int kTextureLodBias[3] = {0, -50, -100};
     rsx_live_draw_set_texture_lod_bias(kTextureLodBias[(int)current.textureDetail]);

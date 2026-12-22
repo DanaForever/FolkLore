@@ -187,10 +187,31 @@ typedef struct rsx_rtgi_contact
 } rsx_rtgi_contact;
 int rsx_rtgi_contact_shadows(const rsx_rtgi_contact* contact);
 
+/* Mirrored rays in place of a cube map the game's shaders took a reflection from
+ * (rsx_rtgi_reflect.hlsl), through the structure of the last run, which has to be
+ * in the same frame and scene. All pictures as large as that scene, and in
+ * NON_PIXEL_SHADER_RESOURCE but `output`: UNORDERED_ACCESS. Leaves the list's
+ * descriptor heaps and compute state changed; 0: nothing was done. */
+typedef struct rsx_rtgi_reflection
+{
+    struct ID3D12GraphicsCommandList* list;
+    uint32_t width, height;         /* the last run's */
+    float reach;                    /* in units of the world: from here on nothing counts, */
+    float full;                     /* ... up to here it does fully */
+    uint32_t show;                  /* diagnostics, 0: none */
+    struct ID3D12Resource* depth;   /* R32_FLOAT, as the light gets it */
+    struct ID3D12Resource* scene;
+    struct ID3D12Resource* share;   /* RGBA16_FLOAT: what the scene gains for each 1 of the cube's colour */
+    struct ID3D12Resource* records; /* R32G32B32A32_FLOAT: folded direction, distance, 1 + packed normal; w 0: none */
+    struct ID3D12Resource* taken;   /* RGBA16_FLOAT: share * the cube's colour, what of it is in the scene */
+    struct ID3D12Resource* output;  /* as the scene */
+} rsx_rtgi_reflection;
+int rsx_rtgi_reflect(const rsx_rtgi_reflection* reflection);
+
 /* How long the steps take on the card in a frame, in ms: the structure,
- * the rays, the probes, the scene, the occlusion; the mean since the last call.
- * Needs the queue's timestamp frequency. */
-#define RSX_RTGI_TIMES 5u
+ * the rays, the probes, the scene, the occlusion, the reflections; the mean
+ * since the last call. Needs the queue's timestamp frequency. */
+#define RSX_RTGI_TIMES 6u
 void rsx_rtgi_clock(uint64_t ticksPerSecond);
 void rsx_rtgi_times(float milliseconds[RSX_RTGI_TIMES]);
 

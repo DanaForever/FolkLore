@@ -23,6 +23,7 @@
 #include "rtgi_classify.h"
 #include "rtgi_classify_reset.h"
 #include "rtgi_contact.h"
+#include "rtgi_reflect.h"
 #include "rtgi_light.h"
 #include "rtgi_occlude.h"
 #include "rtgi_reduce.h"
@@ -58,7 +59,11 @@ namespace
     constexpr UINT kCells = kPictures + 3;
     constexpr UINT kRunFirst = kCells + 2;
     constexpr UINT kLightDescriptors = 8;       /* depth, scene, response, normals, sunlight, output, own, noise */
-    constexpr UINT kRunDescriptors = 3 * kLightDescriptors;     /* ... and as many for the occlusion and for the contact */
+    constexpr UINT kReflections = 4;            /* passes of the reflections in one run, at most */
+    /* ... and as many for the occlusion, for the contact and for each of the reflections */
+    constexpr UINT kRunDescriptors = (3 + kReflections) * kLightDescriptors;
+    constexpr UINT kStamps = 16;                /* of a bank: 0 to 6, then two for each of the reflections */
+    constexpr UINT kReflectionStamps = 7;
     constexpr UINT kDescriptors = kRunFirst + kBanks * kRunsPerBank * kRunDescriptors;
 
     /* RTXGI's packed volume: the bits that say which planes of probes have
@@ -124,6 +129,7 @@ namespace
         ComPtr<ID3D12PipelineState> light;
         ComPtr<ID3D12PipelineState> occlude;
         ComPtr<ID3D12PipelineState> contact;
+        ComPtr<ID3D12PipelineState> reflect;
         ComPtr<ID3D12Resource> corners;
         ComPtr<ID3D12Resource> pictures[3];
         ComPtr<ID3D12Resource> cellsAround;         /* NON_PIXEL_SHADER_RESOURCE at rest */
@@ -158,6 +164,12 @@ namespace
          * them only as they are, as the card reads them when it gets there. */
         uint32_t contactRun = ~0u;
         ID3D12Resource* contactInputs[4] = {};
+        bool cellsLit = false;              /* the last run: what the probes know is on the cells */
+        uint32_t lastWidth = 0;
+        uint32_t lastHeight = 0;
+        uint32_t reflectRun = ~0u;          /* the run the reflections are counted in */
+        uint32_t reflections = 0;
+        uint32_t timedReflections[kBanks] = {};
         uint32_t timesRead = 0;
         bool started = false;
     };
@@ -518,7 +530,7 @@ namespace
     {
         if (timing && state->queries)
         {
-            list->EndQuery(state->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, bank * 8 + index);
+            list->EndQuery(state->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, bank * kStamps + index);
         }
     }
 
@@ -533,23 +545,25 @@ namespace
         const bool light = state->timedLight[bank];
         const bool occlusion = state->timedOcclusion[bank];
         state->timedOcclusion[bank] = false;
-        const D3D12_RANGE range = {bank * 8 * sizeof(UINT64), (bank * 8 + 8) * sizeof(UINT64)};
+        const uint32_t reflections = state->timedReflections[bank];
+        state->timedReflections[bank] = 0;
+        const D3D12_RANGE range = {bank * kStamps * sizeof(UINT64), (bank * kStamps + kStamps) * sizeof(UINT64)};
         const D3D12_RANGE nothingWritten = {0, 0};
         UINT64* ticks = nullptr;
         if (FAILED(state->queryResults->Map(0, &range, reinterpret_cast<void**>(&ticks))))
         {
             return;
         }
-        for (UINT index = 0; index < RSX_RTGI_TIMES; index++)
+        for (UINT index = 0; index < 5 + reflections; index++)
         {
-            if (index && !(index == 4 ? occlusion : light))
+            if (index && index < 5 && !(index == 4 ? occlusion : light))
             {
                 continue;
             }
-            const UINT first = index < 4 ? index : 5;
-            const UINT64 from = ticks[bank * 8 + first];
-            const UINT64 to = ticks[bank * 8 + first + 1];
-            state->milliseconds[index] +=
+            const UINT first = index < 4 ? index : index == 4 ? 5 : kReflectionStamps + 2 * (index - 5);
+            const UINT64 from = ticks[bank * kStamps + first];
+            const UINT64 to = ticks[bank * kStamps + first + 1];
+            state->milliseconds[std::min(index, 5u)] +=
                 to > from && state->ticksPerMillisecond > 0.0 ? (double)(to - from) / state->ticksPerMillisecond : 0.0;
         }
         state->timesRead++;
@@ -674,12 +688,13 @@ extern "C" int rsx_rtgi_start(ID3D12Device* d3dDevice, ID3D12GraphicsCommandList
     /* Contact-hardening shadows are optional: without their pass they look like Softer, and the light and the
      * occlusion work as before. */
     state->contact = makePipeline(g_rtgi_contact, sizeof(g_rtgi_contact));
+    state->reflect = makePipeline(g_rtgi_reflect, sizeof(g_rtgi_reflect));      /* optional too: the cube maps stay */
     D3D12_QUERY_HEAP_DESC queries = {};
     queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-    queries.Count = 8 * kBanks;
+    queries.Count = kStamps * kBanks;
     if (SUCCEEDED(device->CreateQueryHeap(&queries, IID_PPV_ARGS(&state->queries))))
     {
-        state->queryResults = makeBuffer(8 * kBanks * sizeof(UINT64), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+        state->queryResults = makeBuffer(kStamps * kBanks * sizeof(UINT64), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
                                          D3D12_RESOURCE_FLAG_NONE, L"rtgi times");
         if (!state->queryResults)
         {
@@ -707,6 +722,7 @@ extern "C" int rsx_rtgi_run(const rsx_rtgi_frame* frame)
         return 0;
     }
     state->stands = false;
+    state->cellsLit = false;
     const uint32_t bank = frame->bank;
     if (bank != state->lastBank || frame->number != state->lastNumber)
     {
@@ -829,6 +845,8 @@ extern "C" int rsx_rtgi_run(const rsx_rtgi_frame* frame)
     allWritten(list.Get());
     stamp(list.Get(), timing, bank, 1);
     state->stands = true;
+    state->lastWidth = frame->width;
+    state->lastHeight = frame->height;
     state->lastRun = run;
     state->lastUpload = uploadAddress;
     if (timing && state->queries)
@@ -840,8 +858,8 @@ extern "C" int rsx_rtgi_run(const rsx_rtgi_frame* frame)
         state->volumesCleared = false;  /* what the probes know will be old when they are asked again */
         if (timing && state->queries)
         {
-            list->ResolveQueryData(state->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, bank * 8, 2, state->queryResults.Get(),
-                                   bank * 8 * sizeof(UINT64));
+            list->ResolveQueryData(state->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, bank * kStamps, 2, state->queryResults.Get(),
+                                   bank * kStamps * sizeof(UINT64));
             state->timed[bank] = true;
         }
         return 1;
@@ -909,6 +927,7 @@ extern "C" int rsx_rtgi_run(const rsx_rtgi_frame* frame)
              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     };
     lightCells();
+    state->cellsLit = true;
     bind(state->trace.Get());
     rtxgi::d3d12::DDGIVolume* volumes[kVolumes];
     for (UINT index = 0; index < kVolumes; index++)
@@ -980,8 +999,8 @@ extern "C" int rsx_rtgi_run(const rsx_rtgi_frame* frame)
     if (timing && state->queries)
     {
         stamp(list.Get(), timing, bank, 4);
-        list->ResolveQueryData(state->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, bank * 8, 5, state->queryResults.Get(),
-                               bank * 8 * sizeof(UINT64));
+        list->ResolveQueryData(state->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, bank * kStamps, 5, state->queryResults.Get(),
+                               bank * kStamps * sizeof(UINT64));
         state->timed[bank] = true;
     }
     return 2;
@@ -1035,8 +1054,8 @@ extern "C" int rsx_rtgi_occlude(const rsx_rtgi_occlusion* occlusion)
     stamp(list, timing, bank, 6);
     if (timing && state->queries)
     {
-        list->ResolveQueryData(state->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, bank * 8 + 5, 2, state->queryResults.Get(),
-                               (bank * 8 + 5) * sizeof(UINT64));
+        list->ResolveQueryData(state->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, bank * kStamps + 5, 2, state->queryResults.Get(),
+                               (bank * kStamps + 5) * sizeof(UINT64));
         state->timedOcclusion[bank] = true;
     }
     return 1;
@@ -1101,6 +1120,69 @@ extern "C" int rsx_rtgi_contact_shadows(const rsx_rtgi_contact* contact)
     list->SetComputeRootDescriptorTable(6, table(0));
     list->SetComputeRootDescriptorTable(8, table(at));
     list->Dispatch(((contact->width + 3) / 4 + 7) / 8, ((contact->height + 3) / 4 + 7) / 8, 1);
+    return 1;
+}
+
+extern "C" int rsx_rtgi_reflect(const rsx_rtgi_reflection* reflection)
+{
+    if (!state || !state->stands || !state->reflect || reflection->width != state->lastWidth ||
+        reflection->height != state->lastHeight)
+    {
+        return 0;
+    }
+    if (state->reflectRun != state->runs)
+    {
+        state->reflectRun = state->runs;
+        state->reflections = 0;
+    }
+    if (state->reflections >= kReflections)
+    {
+        return 0;
+    }
+    /* Its own block of descriptors each time: the card has yet to read the ones written before. */
+    const uint32_t pass = state->reflections++;
+    const uint32_t bank = state->lastBank;
+    const UINT at = kRunFirst + (bank * kRunsPerBank + state->lastRun) * kRunDescriptors + (3 + pass) * kLightDescriptors;
+    ID3D12Resource* const inputs[5] = {reflection->depth, reflection->scene, reflection->share, reflection->records,
+                                       reflection->taken};
+    for (UINT index = 0; index < 5; index++)
+    {
+        state->device->CreateShaderResourceView(inputs[index], nullptr, descriptor(at + index));
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC nowhere = {};
+    nowhere.Format = DXGI_FORMAT_R32_FLOAT;
+    nowhere.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    state->device->CreateUnorderedAccessView(reflection->output, nullptr, nullptr, descriptor(at + 5));
+    state->device->CreateUnorderedAccessView(nullptr, nullptr, &nowhere, descriptor(at + 6));
+    state->device->CreateUnorderedAccessView(nullptr, nullptr, &nowhere, descriptor(at + 7));
+    ID3D12GraphicsCommandList* list = reflection->list;
+    ID3D12DescriptorHeap* heaps[] = {state->heap.Get()};
+    list->SetDescriptorHeaps(1, heaps);
+    list->SetComputeRootSignature(state->signature.Get());
+    list->SetPipelineState(state->reflect.Get());
+    list->SetComputeRootConstantBufferView(0, state->lastUpload);
+    struct
+    {
+        float reach, full;
+        uint32_t cellsLit, show;
+    } numbers = {reflection->reach, reflection->full, state->cellsLit ? 1u : 0u, reflection->show};
+    list->SetComputeRoot32BitConstants(1, sizeof(numbers) / 4, &numbers, 0);
+    list->SetComputeRootShaderResourceView(2, state->top.buffer->GetGPUVirtualAddress());
+    list->SetComputeRootShaderResourceView(4, state->lastUpload + kUploadPieces);
+    list->SetComputeRootShaderResourceView(5, state->corners->GetGPUVirtualAddress());
+    list->SetComputeRootDescriptorTable(6, table(0));
+    list->SetComputeRootDescriptorTable(8, table(at));
+    const bool timing = state->lastRun == 0;
+    const UINT first = kReflectionStamps + 2 * pass;
+    stamp(list, timing, bank, first);
+    list->Dispatch((reflection->width + 7) / 8, (reflection->height + 7) / 8, 1);
+    stamp(list, timing, bank, first + 1);
+    if (timing && state->queries)
+    {
+        list->ResolveQueryData(state->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, bank * kStamps + first, 2,
+                               state->queryResults.Get(), (UINT64)(bank * kStamps + first) * sizeof(UINT64));
+        state->timedReflections[bank] = pass + 1;
+    }
     return 1;
 }
 
@@ -1169,6 +1251,7 @@ extern "C" struct ID3D12Resource* rsx_rtgi_picture(uint32_t) { return nullptr; }
 extern "C" int rsx_rtgi_run(const rsx_rtgi_frame*) { return 0; }
 extern "C" int rsx_rtgi_occlude(const rsx_rtgi_occlusion*) { return 0; }
 extern "C" int rsx_rtgi_contact_shadows(const rsx_rtgi_contact*) { return 0; }
+extern "C" int rsx_rtgi_reflect(const rsx_rtgi_reflection*) { return 0; }
 extern "C" void rsx_rtgi_clock(uint64_t) {}
 extern "C" void rsx_rtgi_times(float milliseconds[RSX_RTGI_TIMES])
 {

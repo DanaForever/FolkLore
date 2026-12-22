@@ -58,6 +58,9 @@ typedef struct {
     ID3D12Resource* lit;              /* the scene with its light, then what ld_rt_calm makes; UNORDERED_ACCESS at rest */
     ID3D12Resource* own;              /* what rsx_rtgi_frame.own says; UNORDERED_ACCESS at rest */
     ID3D12Resource* noise;            /* rsx_rtgi_frame.noise, made when it is needed first; UNORDERED_ACCESS at rest */
+    ID3D12Resource* mirror[3];        /* what draws that mirror say for the rays: rsx_rtgi_reflection's share, records and
+                                       * taken; made when there is one first; RENDER_TARGET at rest */
+    int mirrorFailed;
     int noiseFailed;
     u32 noisePicture;                 /* ... of which g.dlss_picture, 0: none */
     int calm;                         /* `lit` is ld_rt_calm's and in PIXEL_SHADER_RESOURCE: of surface calmOf as it was ... */
@@ -133,6 +136,7 @@ typedef struct {
     char status[128];                 /* why it cannot be used */
     int ready;
     ID3DBlob* geometryShader;
+    ID3DBlob* geometryShaderMore;     /* the same for programs that read TEX8 or TEX9 */
     ID3D12PipelineState* calmPipeline;        /* k_ld_rt_calm_hlsl, made when it is needed first */
     int calmFailed;
     ld_rt_images images[2];
@@ -222,13 +226,31 @@ typedef struct {
     u32 logFrame;
     u32 statDraws, statTriangles, statSkipped, statMissing, statFull, statLate;
     u32 statScenes, statLit, statAlone, statQuiet, statSpoiled;
+    /* Draws that mirror, whose rays have not been sent yet (ld_rt_reflect). */
+    u32 mirrorWaiting;                /* LD_RT_WAITS_*, 0: none */
+    u32 mirrorSurface;                /* where they were drawn, in g.surfaces, + 1 */
+    u32 mirrorSet;                    /* ... with which of the images */
+    u32 mirrorDepth;                  /* ... and depth buffer, as depthSlot */
+    u32 statMirrored, statMirrorDraws, statMirrorNone, statMirrorRefused;
 } ld_rt_state;
+
+/* render_state_t.reflects. */
+#define LD_RT_REFLECTS_SOLID 2u       /* it writes its depth */
+#define LD_RT_REFLECTS_OVER 3u
+/* ld_rt_state.mirrorWaiting: for the scene's light, or only for the next other draw. */
+#define LD_RT_WAITS_SCENE 1u
+#define LD_RT_WAITS_LATE 2u
+static const DXGI_FORMAT k_ld_rt_mirror_formats[3] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                                      DXGI_FORMAT_R16G16B16A16_FLOAT};
 
 static ld_rt_state g_ld_rt;
 
 /* ---------------------------------------------------------------------------
  * Shaders
  * -----------------------------------------------------------------------*/
+
+/* What ld_vs_more_coordinates adds to the vertex shaders of programs that read TEX8 or TEX9. */
+static const char k_ld_vs_more_outputs[] = "    float4 t8:TEXCOORD8; float4 t9:TEXCOORD9;\n";
 
 /* A triangle's corners to the buffer, and the triangle as a square of one cell
  * into the pictures: its first corner at the top left, the second to the right,
@@ -241,6 +263,9 @@ static const char k_ld_rt_gs_hlsl[] =
     "    float4 fog : FOG;\n"
     "    float4 t0 : TEXCOORD0; float4 t1 : TEXCOORD1; float4 t2 : TEXCOORD2; float4 t3 : TEXCOORD3;\n"
     "    float4 t4 : TEXCOORD4; float4 t5 : TEXCOORD5; float4 t6 : TEXCOORD6; float4 t7 : TEXCOORD7;\n"
+    "#ifdef RT_MORE\n"
+    "    float4 t8 : TEXCOORD8; float4 t9 : TEXCOORD9;\n"
+    "#endif\n"
     "};\n"
     "cbuffer RtCapture : register(b3)\n"
     "{\n"
@@ -291,6 +316,9 @@ static const char k_ld_rt_gs_hlsl[] =
     "        v.fog = RT_AT(fog);\n"
     "        v.t0 = RT_AT(t0); v.t1 = RT_AT(t1); v.t2 = RT_AT(t2); v.t3 = RT_AT(t3);\n"
     "        v.t4 = RT_AT(t4); v.t5 = RT_AT(t5); v.t6 = RT_AT(t6); v.t7 = RT_AT(t7);\n"
+    "#ifdef RT_MORE\n"
+    "        v.t8 = RT_AT(t8); v.t9 = RT_AT(t9);\n"
+    "#endif\n"
     "        square.Append(v);\n"
     "    }\n"
     "}\n";
@@ -695,8 +723,10 @@ static void ld_rt_read_shader(char* hlsl, size_t capacity, ld_rt_shader* result)
 
 /* The shader of a draw into the scene, with the three more targets. After
  * ld_float_output, whose main is the last one in the text. `ends`: the scene
- * cannot hold more than 1. 0: no room, and the text is of no use any more. */
-static int ld_rt_finish_shader(char* hlsl, size_t capacity, const ld_rt_shader* shader, int ends)
+ * cannot hold more than 1. `mirrors`: ld_rt_take_cube has been here; what is
+ * mirrored is no light on the surface, and the light leaves it as it is.
+ * 0: no room, and the text is of no use any more. */
+static int ld_rt_finish_shader(char* hlsl, size_t capacity, const ld_rt_shader* shader, int ends, int mirrors)
 {
     static const char name[] = "main(PSInput input)";
     char* last = NULL;
@@ -717,6 +747,7 @@ static int ld_rt_finish_shader(char* hlsl, size_t capacity, const ld_rt_shader* 
     char* old = last + sizeof(renamed) - 1u;
     memmove(old, old + sizeof(name) - 1u, strlen(old + sizeof(name) - 1u) + 1u);
     const int holes = strstr(hlsl, "discard") != NULL;
+    const char* const ground = mirrors ? "ground" : "result.colour.rgb";
     /* What no sun shines on (the sky, a lit window) has its light of its own.
      * People have more lights than the two that were looked for. */
     char lit[160] = "1.0";
@@ -753,7 +784,7 @@ static int ld_rt_finish_shader(char* hlsl, size_t capacity, const ld_rt_shader* 
                  "        PSInput bare = input;          /* only the haze in front of it */\n"
                  "        bare.col0.rgb = 0.0;\n"
                  "        _rt_lamp = 0.0;\n"
-                 "        answer = max(result.colour.rgb - _rt_game(bare)%s.rgb, 0.0);\n"
+                 "        answer = max(%s - _rt_game(bare)%s.rgb, 0.0);\n"
                  "        if (any(shine + other > 0.0))\n"
                  "        {\n"
                  "            answer /= %s + 1.19 * (shine + other) + 0.001;\n"
@@ -764,7 +795,7 @@ static int ld_rt_finish_shader(char* hlsl, size_t capacity, const ld_rt_shader* 
                  "            known = 2.0 / 3.0;\n"
                  "        }\n"
                  "    }\n",
-                 sun, other, several ? ".t0" : "", ambient);
+                 sun, other, ground, several ? ".t0" : "", ambient);
     }
     char leave[320] = "";
     if (holes)
@@ -784,7 +815,18 @@ static int ld_rt_finish_shader(char* hlsl, size_t capacity, const ld_rt_shader* 
                  "#endif\n",
                  shader->kind != RSX_RTGI_WORLD);
     }
-    char suffix[4096];
+    char without[256] = "";
+    if (mirrors)
+    {
+        snprintf(without, sizeof(without),
+                 "#ifndef RT_CELL\n"
+                 "    _rx_none = 1.0;\n"
+                 "    const float3 ground = _rt_game(input)%s.rgb;\n"
+                 "#else\n"
+                 "    const float3 ground = result.colour.rgb;\n"
+                 "#endif\n", several ? ".t0" : "");
+    }
+    char suffix[5120];
     snprintf(suffix, sizeof(suffix),
              "\nstruct RtOutput { float4 colour : SV_TARGET0; float4 response : SV_TARGET1; float4 sun : SV_TARGET2;\n"
              "                  float4 normal : SV_TARGET3; };\n"
@@ -793,7 +835,7 @@ static int ld_rt_finish_shader(char* hlsl, size_t capacity, const ld_rt_shader* 
              "    RtOutput result;\n"
              "    _rt_lamp = 0.0;\n"
              "    result.colour = _rt_game(input)%s;\n"
-             "%s"
+             "%s%s"
              "    float3 answer = 0.0;\n"
              "    float known = 1.0;\n"
              "    result.sun = 0.0;\n"
@@ -801,9 +843,9 @@ static int ld_rt_finish_shader(char* hlsl, size_t capacity, const ld_rt_shader* 
              "    {\n"
              "        PSInput away = input;          /* the sun behind the surface */\n"
              "        away.tc3.xyz = %s;\n"
-             "        result.sun.rgb = max(result.colour.rgb - _rt_game(away)%s.rgb, 0.0);\n"
+             "        result.sun.rgb = max(%s - _rt_game(away)%s.rgb, 0.0);\n"
              "        _rt_lamp = 1.0;\n"
-             "        answer = _rt_game(input)%s.rgb - result.colour.rgb;\n"
+             "        answer = _rt_game(input)%s.rgb - %s;\n"
              "    }\n"
              "%s"
              "    if (%d && known == 1.0)\n"
@@ -833,18 +875,155 @@ static int ld_rt_finish_shader(char* hlsl, size_t capacity, const ld_rt_shader* 
              "%s"
              "    return result;\n"
              "}\n",
-             several ? ".t0" : "", holes ? "    const float hole = _rt_hole;\n" : "", shader->answers,
+             several ? ".t0" : "", holes ? "    const float hole = _rt_hole;\n" : "", without, shader->answers,
              /* Which way the sun is told in: as the surface's normal, in the world, or
               * as its normal map. With TEXCOORD5 it is the map, and the normal is only
               * there to turn a reflection into the world. */
              strstr(hlsl, "normalize(((input.tc2).xyzw).xyz)") && !strstr(hlsl, "normalize(((input.tc5).xyzw).xyz)")
                  ? "-input.tc2.xyz" : "float3(0.0, 0.0, -1.0)",
-             several ? ".t0" : "", several ? ".t0" : "", flat, shader->kind == RSX_RTGI_WORLD, ends, lit, shader->kind,
+             ground, several ? ".t0" : "", several ? ".t0" : "", ground, flat, shader->kind == RSX_RTGI_WORLD, ends, lit, shader->kind,
              flat[0] ? "1.0" : "0.5",
              flat[0] ? "known" : "0.0", leave);
     return ld_rt_insert(hlsl, capacity, hlsl + strlen(hlsl), suffix) &&
            (!holes || ld_rt_insert(hlsl, capacity, hlsl, k_ld_rt_holes_hlsl)) &&
            ld_rt_insert(hlsl, capacity, hlsl, k_ld_rt_before_hlsl);
+}
+
+/* Before all else is done to it: _rx_look in place of a shader's one lookup in the
+ * cube map in `unitBit`. 0: not that kind of shader, and the text is as it was. */
+static int ld_rt_take_cube(char* hlsl, size_t capacity, u32 unitBit)
+{
+    static const char bank[] = "SamplerState rsx_samp[16] : register(s0);\n";
+    static const char look[] = "_rx_look(";
+    /* All of these turn the mirrored view into the world the same way: by TEX5, TEX8 and the normal in TEX2. */
+    static const char* const frame[4] = {"normalize(((input.tc4).xyzw).xyz)", "normalize(((input.tc5).xyzw).xyz)",
+                                         "normalize(((input.tc8).xyzw).xyz)", "normalize(((input.tc2).xyzw).xyz)"};
+    u32 unit = 0;
+    while (unit < 16u && !((unitBit >> unit) & 1u))
+    {
+        unit++;
+    }
+    char lookup[48];
+    const size_t length = (size_t)snprintf(lookup, sizeof(lookup), "rsx_tex%u.Sample(rsx_samp[%u], ", unit, unit);
+    char* at = strstr(hlsl, lookup);
+    if (!at || strstr(at + 1, lookup) || !strstr(hlsl, bank) || strlen(hlsl) + 12288u > capacity)
+    {
+        return 0;
+    }
+    for (u32 index = 0; index < 4; index++)
+    {
+        if (!strstr(hlsl, frame[index]))
+        {
+            return 0;
+        }
+    }
+    memcpy(at, look, sizeof(look) - 1u);
+    memmove(at + sizeof(look) - 1u, at + length, strlen(at + length) + 1u);
+    char helper[800];
+    snprintf(helper, sizeof(helper),
+             "static float _rx_more = 0.0;\n"
+             "static float _rx_none = 0.0;       /* 1: as if the cube map were black */\n"
+             "static float3 _rx_way = 0.0;\n"
+             "static float3 _rx_cube = 0.0;\n"
+             "float4 _rx_look(float3 way)\n"
+             "{\n"
+             "    const float4 found = rsx_tex%u.Sample(rsx_samp[%u], way);\n"
+             "    _rx_way = way;\n"
+             "    _rx_cube = found.rgb;\n"
+             "    return float4(_rx_none > 0.5 ? (float3)0.0 : found.rgb + _rx_more, found.a);\n"
+             "}\n", unit, unit);
+    return ld_rt_insert(hlsl, capacity, strstr(hlsl, bank) + sizeof(bank) - 1u, helper);
+}
+
+/* After all else: three more targets. How much of the cube's colour gets into the
+ * scene, where the mirrored ray goes, and what of the cube's colour is in the
+ * scene. `receiver`: ld_rt_finish_shader has been here. 0: no room, and the text
+ * is of no use any more. */
+static int ld_rt_finish_mirror(char* hlsl, size_t capacity, int receiver, int ends)
+{
+    static const char name[] = "main(PSInput input)";
+    static const char renamed[] = "_rx_first(PSInput input)";
+    char* last = NULL;
+    for (char* found = strstr(hlsl, name); found; found = strstr(found + 1, name))
+    {
+        last = found;
+    }
+    if (!last)
+    {
+        return 0;
+    }
+    const int several = receiver ? strstr(hlsl, "PSOutput _rt_game(PSInput input)") != NULL
+                                 : last - hlsl >= 9 && strncmp(last - 9, "PSOutput ", 9) == 0;
+    if (!ld_rt_insert(hlsl, capacity, last, renamed))
+    {
+        return 0;
+    }
+    char* old = last + sizeof(renamed) - 1u;
+    memmove(old, old + sizeof(name) - 1u, strlen(old + sizeof(name) - 1u) + 1u);
+    const char* const part = several ? ".t0" : "";
+    const char* const limit = ends ? "1.0" : "1000.0";
+    const u32 behind = receiver ? 4u : 1u;
+    char first[480];
+    if (receiver)
+    {
+        snprintf(first, sizeof(first),
+                 "    const RtOutput lit = _rx_first(input);\n"
+                 "    result.colour = lit.colour;\n"
+                 "    result.response = lit.response;\n"
+                 "    result.sun = lit.sun;\n"
+                 "    result.normal = lit.normal;\n"
+                 "    _rt_lamp = 0.0;\n"
+                 "    _rx_none = 0.0;\n");
+    }
+    else
+    {
+        snprintf(first, sizeof(first), "    result.colour = _rx_first(input)%s;\n", part);
+    }
+    char text[4096];
+    const int length = snprintf(text, sizeof(text),
+             "\n%s"
+             "struct RxOutput\n"
+             "{\n"
+             "    float4 colour : SV_TARGET0;\n"
+             "%s"
+             "    float4 share : SV_TARGET%u; float4 record : SV_TARGET%u; float4 taken : SV_TARGET%u;\n"
+             "};\n"
+             "float2 _rx_fold(float3 v)\n"
+             "{\n"
+             "    v /= abs(v.x) + abs(v.y) + abs(v.z);\n"
+             "    return v.z >= 0.0 ? v.xy : (1.0 - abs(v.yx)) * float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);\n"
+             "}\n"
+             "RxOutput main(PSInput input)\n"
+             "{\n"
+             "    RxOutput result;\n"
+             "%s"
+             "    float3 way = _rx_way;\n"
+             "    const float3 cube = _rx_cube;\n"
+             "    _rx_more = 0.25;                   /* how steeply the picture follows the cube's colour, where it is */\n"
+             "    const float3 brighter = %s(input)%s.rgb;\n"
+             "    const float3 share = 4.0 * max(min(brighter, %s) - min(result.colour.rgb, %s), 0.0);\n"
+             "    const float covers = saturate(result.colour.a);      /* they are blended as the colour is */\n"
+             "    result.share = float4(share, covers);\n"
+             "    result.taken = float4(share * cube, covers);\n"
+             "    result.record = 0.0;\n"
+             "    if (dot(way, way) > 0.25 && dot(input.tc5.xyz, input.tc5.xyz) > 0.0 && dot(input.tc2.xyz, input.tc2.xyz) > 0.0)\n"
+             "    {\n"
+             "        /* The game mirrors the view once more along the tangent, which nobody sees in a\n"
+             "         * painted panorama. A ray would go to the wrong side. */\n"
+             "        const float3 along = normalize(input.tc5.xyz);\n"
+             "        way = normalize(way);\n"
+             "        way -= 2.0 * dot(way, along) * along;\n"
+             "        const uint2 facing = (uint2)round(saturate(_rx_fold(normalize(input.tc2.xyz)) * 0.5 + 0.5) * 4095.0);\n"
+             "        result.record = float4(_rx_fold(way), input.position.w, 1.0 + (float)facing.x + 4096.0 * (float)facing.y);\n"
+             "    }\n"
+             "    return result;\n"
+             "}\n"
+             "%s",
+             receiver ? "#ifdef RT_CELL\nRtOutput main(PSInput input) { return _rx_first(input); }\n#else\n" : "",
+             receiver ? "    float4 response : SV_TARGET1; float4 sun : SV_TARGET2; float4 normal : SV_TARGET3;\n" : "",
+             behind, behind + 1u, behind + 2u, first, receiver ? "_rt_game" : "_rx_first", part, limit, limit,
+             receiver ? "#endif\n" : "");
+    return length > 0 && (size_t)length < sizeof(text) && ld_rt_insert(hlsl, capacity, hlsl + strlen(hlsl), text);
 }
 
 /* ---------------------------------------------------------------------------
@@ -906,6 +1085,77 @@ static int ld_rt_receiver_wanted(const render_state_t* state, u32 clipWidth, u32
            !ld_dlss_flat_program();
 }
 
+/* Whether surfaces that mirror a cube map send rays instead (rsx_live_draw_set_reflections). */
+static int ld_rt_mirrors(void)
+{
+    static int forced = -2;
+    if (forced == -2)
+    {
+        const char* text = getenv("LD_RT_MIRROR");     /* in place of the setting */
+        forced = text && *text ? atoi(text) : -1;
+    }
+    return (forced >= 0 ? forced : (int)InterlockedCompareExchange(&g_ld_requested_reflections, 0, 0)) != 0 &&
+           ld_rt_captures();
+}
+
+/* What kind of mirroring surface a draw is, for which its pipeline writes three
+ * more pictures; 0: none. How its colour gets into the scene has to be known. */
+static u32 ld_rt_reflector_wanted(const render_state_t* state, u32 clipWidth, u32 clipHeight, u32 cubeMask,
+                                  const u8* program, u32 programBytes)
+{
+    if (!cubeMask || !ld_rt_on() || !ld_rt_mirrors() || !state->depth_test || state->rt_count > 1u ||
+        (state->color_mask & 0x00010101u) != 0x00010101u || !ld_surface_is_scene(clipWidth, clipHeight) ||
+        (rsx_dsp_shader_control(&g.rsx) & 0xEu) || ld_dlss_flat_program())
+    {
+        return 0;
+    }
+    if (state->blend_enable)
+    {
+        /* What of the cube's colour is in the picture has to be blended by factors the other pictures have too. */
+        const u32 factors[2] = {state->sf_rgb, state->df_rgb};
+        for (u32 index = 0; index < 2; index++)
+        {
+            if ((factors[index] & 0xFF00u) == 0x0300u && factors[index] != 0x0302u && factors[index] != 0x0303u)
+            {
+                return 0;
+            }
+        }
+        if (gcm_blend_op(state->eq_rgb) != D3D12_BLEND_OP_ADD)
+        {
+            return 0;
+        }
+    }
+    const u32 units = rsx_fp_texture_units(program, programBytes) & cubeMask;
+    if (!units || (units & (units - 1u)))
+    {
+        return 0;
+    }
+    return state->depth_write ? LD_RT_REFLECTS_SOLID : LD_RT_REFLECTS_OVER;
+}
+
+/* apply_render_state for a pipeline with the three behind all others. */
+static void ld_rt_apply_mirror(D3D12_GRAPHICS_PIPELINE_STATE_DESC* description)
+{
+    const u32 first = description->NumRenderTargets;
+    description->BlendState.IndependentBlendEnable = TRUE;
+    for (u32 index = 0; index < 3; index++)
+    {
+        D3D12_RENDER_TARGET_BLEND_DESC* blend = &description->BlendState.RenderTarget[first + index];
+        memset(blend, 0, sizeof(*blend));
+        if (index != 1u)
+        {
+            /* What the draw lies over keeps its part of these as it does of the scene. */
+            *blend = description->BlendState.RenderTarget[0];
+            blend->SrcBlendAlpha = D3D12_BLEND_ONE;
+            blend->DestBlendAlpha = D3D12_BLEND_ZERO;
+            blend->BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        }
+        blend->RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        description->RTVFormats[first + index] = k_ld_rt_mirror_formats[index];
+    }
+    description->NumRenderTargets = first + 3u;
+}
+
 /* apply_render_state for a pipeline with the three more targets. */
 static void ld_rt_apply_targets(D3D12_GRAPHICS_PIPELINE_STATE_DESC* description, const render_state_t* state)
 {
@@ -939,7 +1189,9 @@ static ID3D12PipelineState* ld_rt_build_capture_pso(const char* vertexSource, co
                                                     const render_state_t* renderState,
                                                     const rsx_vertex_layout_plan* layout, int packedPayload)
 {
-    if (!renderState->gi_receiver || !g_ld_rt.geometryShader)
+    ID3DBlob* const geometryShader =
+        strstr(vertexSource, k_ld_vs_more_outputs) ? g_ld_rt.geometryShaderMore : g_ld_rt.geometryShader;
+    if (!renderState->gi_receiver || !geometryShader)
     {
         return NULL;
     }
@@ -963,7 +1215,7 @@ static ID3D12PipelineState* ld_rt_build_capture_pso(const char* vertexSource, co
         strcpy(vertexText + (place - vertexSource), after);
         strcat(vertexText + (place - vertexSource), place + sizeof(before) - 1u);
         /* With HDR and without holes it is the scene's own text, which is compiled already. */
-        snprintf(pixelText, pixelLength, "%s%s%s", holes || !renderState->rt_fp16 ? "#define RT_CELL 1\n" : "",
+        snprintf(pixelText, pixelLength, "%s%s%s", holes || !renderState->rt_fp16 || renderState->reflects ? "#define RT_CELL 1\n" : "",
                  holes ? k_ld_rt_cell_hlsl : "", pixelSource);
         vertexShader = ld_dlss_compile(vertexText, "main", "vs_5_0", 'V');
         pixelShader = vertexShader ? ld_dlss_compile(pixelText, "main", "ps_5_0", 'P') : NULL;
@@ -989,8 +1241,8 @@ static ID3D12PipelineState* ld_rt_build_capture_pso(const char* vertexSource, co
         description.pRootSignature = g.rootsig_x;
         description.VS.pShaderBytecode = vertexShader->lpVtbl->GetBufferPointer(vertexShader);
         description.VS.BytecodeLength = vertexShader->lpVtbl->GetBufferSize(vertexShader);
-        description.GS.pShaderBytecode = g_ld_rt.geometryShader->lpVtbl->GetBufferPointer(g_ld_rt.geometryShader);
-        description.GS.BytecodeLength = g_ld_rt.geometryShader->lpVtbl->GetBufferSize(g_ld_rt.geometryShader);
+        description.GS.pShaderBytecode = geometryShader->lpVtbl->GetBufferPointer(geometryShader);
+        description.GS.BytecodeLength = geometryShader->lpVtbl->GetBufferSize(geometryShader);
         description.PS.pShaderBytecode = pixelShader->lpVtbl->GetBufferPointer(pixelShader);
         description.PS.BytecodeLength = pixelShader->lpVtbl->GetBufferSize(pixelShader);
         description.InputLayout.pInputElementDescs = elementCount ? elements : NULL;
@@ -1051,7 +1303,14 @@ static void ld_rt_start(void)
         rsx_rtgi_clock(frequency);
     }
     rt->geometryShader = ld_dlss_compile(k_ld_rt_gs_hlsl, "main", "gs_5_0", 'V');
-    if (!rt->geometryShader)
+    char* more = (char*)malloc(sizeof(k_ld_rt_gs_hlsl) + 32u);
+    if (more)
+    {
+        snprintf(more, sizeof(k_ld_rt_gs_hlsl) + 32u, "#define RT_MORE 1\n%s", k_ld_rt_gs_hlsl);
+        rt->geometryShaderMore = ld_dlss_compile(more, "main", "gs_5_0", 'V');
+        free(more);
+    }
+    if (!rt->geometryShader || !rt->geometryShaderMore)
     {
         snprintf(rt->status, sizeof(rt->status), "its geometry shader could not be built");
         fprintf(stderr, "[rt] ray traced light: not available, %s\n", rt->status);
@@ -1067,6 +1326,16 @@ static void ld_rt_start(void)
         view.Format = formats[index];
         view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
         g.dev->lpVtbl->CreateRenderTargetView(g.dev, rsx_rtgi_picture(index), &view, rtv_handle(RTV_RT_CELLS + index));
+    }
+    static const DXGI_FORMAT beside[3] = {DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                          DXGI_FORMAT_R10G10B10A2_UNORM};       /* ld_rt_apply_targets's */
+    for (u32 index = 0; index < 6; index++)
+    {
+        D3D12_RENDER_TARGET_VIEW_DESC view;
+        memset(&view, 0, sizeof(view));
+        view.Format = index < 3u ? beside[index] : k_ld_rt_mirror_formats[index - 3u];
+        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        g.dev->lpVtbl->CreateRenderTargetView(g.dev, NULL, &view, rtv_handle(RTV_RT_NOTHING + index));
     }
     rt->wanted = 1;
     rt->reset = 1;
@@ -1084,6 +1353,7 @@ static void ld_rt_stop(void)
         g.psos[entryIndex].capture_pso = NULL;
     }
     ld_dlss_release(rt->geometryShader);
+    ld_dlss_release(rt->geometryShaderMore);
     for (u32 set = 0; set < 2; set++)
     {
         ld_dlss_release(rt->images[set].response);
@@ -1092,6 +1362,10 @@ static void ld_rt_stop(void)
         ld_dlss_release(rt->images[set].lit);
         ld_dlss_release(rt->images[set].own);
         ld_dlss_release(rt->images[set].noise);
+        for (u32 index = 0; index < 3; index++)
+        {
+            ld_dlss_release(rt->images[set].mirror[index]);
+        }
     }
     ld_dlss_release(rt->calmPipeline);
     memset(rt, 0, sizeof(*rt));
@@ -1109,9 +1383,13 @@ static void ld_rt_new_list(void)
 
 static void ld_rt_release_images(ld_rt_images* images)
 {
-    ID3D12Resource** textures[6] = {&images->response, &images->sun, &images->normals, &images->lit, &images->own,
-                                    &images->noise};
-    for (u32 index = 0; index < 6; index++)
+    ID3D12Resource** textures[9] = {&images->response, &images->sun, &images->normals, &images->lit, &images->own,
+                                    &images->noise, &images->mirror[0], &images->mirror[1], &images->mirror[2]};
+    if (g_ld_rt.mirrorWaiting && &g_ld_rt.images[g_ld_rt.mirrorSet] == images)
+    {
+        g_ld_rt.mirrorWaiting = 0;
+    }
+    for (u32 index = 0; index < 9; index++)
     {
         if (*textures[index])
         {
@@ -1121,6 +1399,7 @@ static void ld_rt_release_images(ld_rt_images* images)
     }
     images->width = 0;
     images->noiseFailed = 0;
+    images->mirrorFailed = 0;
     images->noisePicture = 0;
     images->calm = 0;
 }
@@ -1203,6 +1482,37 @@ static int ld_rt_noise_ready(u32 set)
         rt->calmFailed = !rt->calmPipeline;
     }
     return images->noise && rt->calmPipeline;
+}
+
+/* Whether there are pictures for the mirrored rays beside these images' scene. */
+static int ld_rt_mirror_ready(u32 set)
+{
+    static const wchar_t* const names[3] = {L"rt mirror share", L"rt mirror records", L"rt mirror taken"};
+    ld_rt_images* images = &g_ld_rt.images[set];
+    if (images->mirror[0] || images->mirrorFailed)
+    {
+        return images->mirror[0] != NULL;
+    }
+    for (u32 index = 0; index < 3; index++)
+    {
+        images->mirror[index] = ld_dlss_texture(images->width, images->height, k_ld_rt_mirror_formats[index],
+                                                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                names[index]);
+        images->mirrorFailed |= !images->mirror[index];
+    }
+    for (u32 index = 0; index < 3; index++)
+    {
+        if (images->mirrorFailed)
+        {
+            ld_dlss_release(images->mirror[index]);
+            images->mirror[index] = NULL;
+            continue;
+        }
+        g.dev->lpVtbl->CreateRenderTargetView(g.dev, images->mirror[index], NULL, rtv_handle(RTV_RT_MIRROR + set * 3u + index));
+    }
+    fprintf(stderr, "[rt] pictures for mirrored rays at %ux%u%s\n", images->width, images->height,
+            images->mirrorFailed ? ": no room" : "");
+    return !images->mirrorFailed;
 }
 
 /* `lit` can be written again. */
@@ -1482,6 +1792,7 @@ static void ld_rt_new_scene(u32 depthSlot)
     rt->cameraValid = 0;
     rt->painted = 0;
     rt->spoiled = 0;
+    rt->mirrorWaiting = 0;
 }
 
 /* A clear of the depth buffer at this guest address: another scene begins. */
@@ -1498,6 +1809,7 @@ static void ld_rt_follow_clear(u32 location, u32 offset)
 /* Before a draw into surface `target`, with depth buffer `depthSlot`, that reads
  * `sources`: whether the scene is to get its light first (ld_rt_take_step).
  * Goes by what ld_ao_before_draw goes by. */
+static int ld_rt_stands(u32 depthSlot);
 static int ld_rt_before_draw(u32 target, u32 depthSlot, const u32* sources, u32 sourceCount)
 {
     ld_rt_state* rt = &g_ld_rt;
@@ -1599,34 +1911,75 @@ static int ld_rt_before_draw(u32 target, u32 depthSlot, const u32* sources, u32 
     return 0;
 }
 
-/* The three more render targets of a draw whose pipeline has them (rtvs[1] to
- * rtvs[3]); 0 when there are none to bind. */
-static int ld_rt_targets(u32 target, D3D12_CPU_DESCRIPTOR_HANDLE* rtvs)
+/* The more render targets of a draw whose pipeline has them, behind rtvs[0]: three
+ * for the light, three for mirrored rays. How many are to be bound in all. */
+static u32 ld_rt_targets(u32 target, u32 depthSlot, D3D12_CPU_DESCRIPTOR_HANDLE* rtvs)
 {
     ld_rt_state* rt = &g_ld_rt;
-    if (!g.psos[g_ld_current_pso.entry].gi_receiver)
+    const psocache_t* entry = &g.psos[g_ld_current_pso.entry];
+    if (!entry->gi_receiver && !entry->reflects)
     {
-        return 0;
+        return 1;
     }
     const surface_t* surface = &g.surfaces[target];
     const u32 width = ld_surface_x(surface, surface->w);
     const u32 height = ld_surface_scaled(surface, surface->h);
-    u32 set = rt->images_at;
+    int set = (int)rt->images_at;
     if (!rt->images[set].width || rt->images[set].width != width || rt->images[set].height != height ||
         rt->images[set].format != surface->fmt)
     {
-        const int found = ld_rt_images_for(width, height, surface->fmt);
-        if (found < 0)
+        set = ld_rt_images_for(width, height, surface->fmt);
+        if (set < 0 && !entry->reflects)
         {
-            return 0;
+            return 1;
         }
-        set = (u32)found;
+    }
+    u32 count = 1;
+    for (u32 index = 0; index < 3 && entry->gi_receiver; index++)
+    {
+        rtvs[count++] = rtv_handle(set < 0 ? RTV_RT_NOTHING + index : RTV_RT_SCENE + (u32)set * 3u + index);
+    }
+    if (!entry->reflects)
+    {
+        return count;
+    }
+    /* Before the scene's light all wait for it: it makes the structure the rays go through.
+     * What comes after it can only be of the same place, and in pictures of the same size. */
+    u32 waits = 0;
+    if (set >= 0 && rt->outcome == LD_AO_PENDING && rt->frame == g_ld_frames && rt->surface == target + 1u &&
+        rt->depthSlot == depthSlot)
+    {
+        waits = LD_RT_WAITS_SCENE;
+    }
+    else if (set >= 0 && rt->outcome != LD_AO_PENDING && ld_rt_stands(depthSlot) && (u32)set == rt->images_at)
+    {
+        waits = LD_RT_WAITS_LATE;
+    }
+    if (rt->mirrorWaiting && (rt->mirrorWaiting != waits || rt->mirrorSurface != target + 1u || rt->mirrorSet != (u32)set ||
+                              rt->mirrorDepth != depthSlot))
+    {
+        waits = 0;
+    }
+    waits = waits && ld_rt_mirror_ready((u32)set) ? waits : 0u;
+    rt->statMirrorDraws++;
+    rt->statMirrorNone += !waits;
+    if (waits && !rt->mirrorWaiting)
+    {
+        static const float nothing[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (u32 index = 0; index < 3; index++)       /* all: two are blended into */
+        {
+            g.list->lpVtbl->ClearRenderTargetView(g.list, rtv_handle(RTV_RT_MIRROR + (u32)set * 3u + index), nothing, 0, NULL);
+        }
+        rt->mirrorWaiting = waits;
+        rt->mirrorSurface = target + 1u;
+        rt->mirrorSet = (u32)set;
+        rt->mirrorDepth = depthSlot;
     }
     for (u32 index = 0; index < 3; index++)
     {
-        rtvs[1u + index] = rtv_handle(RTV_RT_SCENE + set * 3u + index);
+        rtvs[count++] = rtv_handle(waits ? RTV_RT_MIRROR + (u32)set * 3u + index : RTV_RT_NOTHING + 3u + index);
     }
-    return 1;
+    return count;
 }
 
 /* ---------------------------------------------------------------------------
@@ -2422,14 +2775,16 @@ static void ld_rt_log(void)
             "[rt] frame %u: %u of %u scenes lit (left alone: %u of people only, %u of several pictures, %u of another camera); %u things kept (%u "
             "triangles), %u pieces anew (%u); a frame: %.0f draws taken in (%.0f triangles), %.0f known, %.1f without a "
             "pipeline, %.1f without room, %.1f after the light; ambient %.2f %.2f %.2f%s, sun %.2f %.2f %.2f%s (changed %u and %u times); "
-            "card: structure %.2f, rays %.2f, probes %.2f, light %.2f, occlusion %.2f ms\n",
+            "card: structure %.2f, rays %.2f, probes %.2f, light %.2f, occlusion %.2f, reflections %.2f ms; mirrors: %u draws (%u without rays), %u passes, %u refused\n",
             g_ld_frames, rt->statLit, rt->statScenes, rt->statAlone, rt->statQuiet, rt->statSpoiled,
             rt->keptCount, rt->cellsKept, rt->movingCount, rt->cellsMoving, (double)rt->statDraws / frames,
             (double)rt->statTriangles / frames, (double)rt->statSkipped / frames, (double)rt->statMissing / frames,
             (double)rt->statFull / frames, (double)rt->statLate / frames, (double)rt->ambientNow[0], (double)rt->ambientNow[1], (double)rt->ambientNow[2],
             rt->room ? " (light maps)" : "", (double)rt->sun[0], (double)rt->sun[1], (double)rt->sun[2],
             rt->sunChoice.valid ? "" : " (none)", rt->ambientChoice.changes, rt->sunChoice.changes, (double)times[0], (double)times[1],
-            (double)times[2], (double)times[3], (double)times[4]);
+            (double)times[2], (double)times[3], (double)times[4], (double)times[5], rt->statMirrorDraws, rt->statMirrorNone,
+            rt->statMirrored, rt->statMirrorRefused);
+    rt->statMirrorDraws = rt->statMirrorNone = rt->statMirrored = rt->statMirrorRefused = 0;
     rt->statDraws = rt->statTriangles = rt->statSkipped = rt->statMissing = rt->statFull = rt->statLate = 0;
     rt->statScenes = rt->statLit = rt->statAlone = rt->statQuiet = rt->statSpoiled = 0;
     rt->ambientChoice.changes = rt->sunChoice.changes = 0;
@@ -2673,6 +3028,100 @@ static int ld_rt_stands(u32 depthSlot)
 static int ld_rt_lit_now(void)
 {
     return g_ld_rt.outcome == LD_AO_APPLIED;
+}
+
+/* Sends the mirrored rays of the draws that wait for it and puts what they find
+ * into their surface, in place of what the game took from a cube map; that is
+ * in RENDER_TARGET, and left there. Changes the list's descriptor heaps and
+ * compute state. `ends`: nothing may wait any longer. */
+static void ld_rt_reflect(int ends)
+{
+    ld_rt_state* rt = &g_ld_rt;
+    const u32 waited = rt->mirrorWaiting;
+    if (!waited || (waited == LD_RT_WAITS_SCENE && rt->outcome == LD_AO_PENDING && rt->frame == g_ld_frames && !ends))
+    {
+        return;
+    }
+    rt->mirrorWaiting = 0;
+    ld_rt_images* images = &rt->images[rt->mirrorSet];
+    const u32 surfaceIndex = rt->mirrorSurface - 1u;
+    surface_t* scene = &g.surfaces[surfaceIndex];
+    zdepth_t* depth = &g.zdepths[rt->mirrorDepth - 1u];
+    /* The scene's step has been taken: until then a structure can be the last scene's. With light or without. */
+    if (rt->outcome == LD_AO_PENDING || !ld_rt_stands(rt->mirrorDepth) || !images->mirror[0] ||
+        images->width != ld_surface_x(scene, scene->w) || images->height != ld_surface_scaled(scene, scene->h) ||
+        images->format != scene->fmt || !depth->snapshot || !depth->snapshot_valid ||
+        depth->snapshot_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+    {
+        rt->statMirrorRefused++;
+        return;
+    }
+    ld_rt_calm_ends(images);
+    const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const D3D12_RESOURCE_STATES target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    D3D12_RESOURCE_BARRIER barriers[6];
+    ld_dlss_barrier(&barriers[0], scene->tex, target, read);
+    ld_dlss_barrier(&barriers[1], depth->snapshot, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, read);
+    for (u32 index = 0; index < 3; index++)
+    {
+        ld_dlss_barrier(&barriers[2u + index], images->mirror[index], target, read);
+    }
+    g.list->lpVtbl->ResourceBarrier(g.list, 5, barriers);
+    rsx_rtgi_reflection reflection;
+    memset(&reflection, 0, sizeof(reflection));
+    reflection.list = g.list;
+    reflection.width = images->width;
+    reflection.height = images->height;
+    reflection.reach = 600.0f;
+    reflection.full = 250.0f;
+    static float shown = -1.0f;
+    if (shown < 0.0f)
+    {
+        shown = ld_ao_option("LD_REFLECT_VIEW", 0.0f);      /* rsx_rtgi_reflect.hlsl's `show` */
+    }
+    reflection.show = (u32)shown;
+    reflection.depth = depth->snapshot;
+    reflection.scene = scene->tex;
+    reflection.share = images->mirror[0];
+    reflection.records = images->mirror[1];
+    reflection.taken = images->mirror[2];
+    reflection.output = images->lit;
+    const int done = rsx_rtgi_reflect(&reflection);
+    if (done)
+    {
+        rt->cornersList = rt->list;   /* read in this one now, maybe a later one than the light's */
+    }
+    ld_dlss_barrier(&barriers[0], scene->tex, read, done ? D3D12_RESOURCE_STATE_COPY_DEST : target);
+    ld_dlss_barrier(&barriers[1], depth->snapshot, read, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    for (u32 index = 0; index < 3; index++)
+    {
+        ld_dlss_barrier(&barriers[2u + index], images->mirror[index], read, target);
+    }
+    ld_dlss_barrier(&barriers[5], images->lit, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->lpVtbl->ResourceBarrier(g.list, done ? 6u : 5u, barriers);
+    if (done)
+    {
+        g.list->lpVtbl->CopyResource(g.list, scene->tex, images->lit);
+        ld_dlss_barrier(&barriers[0], scene->tex, D3D12_RESOURCE_STATE_COPY_DEST, target);
+        ld_dlss_barrier(&barriers[1], images->lit, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        g.list->lpVtbl->ResourceBarrier(g.list, 2, barriers);
+        ld_surface_note_write(surfaceIndex, LD_SURFACE_WRITE_DRAW);
+    }
+    rt->statMirrored += done != 0;
+    rt->statMirrorRefused += !done;
+    g_ld_ring_epoch++;                /* a repeated draw would go into pictures that have been read */
+}
+
+/* Before any draw into `target`: those that lie over the scene and mirror get
+ * their rays before anything else does. */
+static void ld_rt_reflect_before(u32 target)
+{
+    const ld_rt_state* rt = &g_ld_rt;
+    if (rt->mirrorWaiting == LD_RT_WAITS_LATE &&
+        !(g.psos[g_ld_current_pso.entry].reflects && rt->mirrorSurface == target + 1u))
+    {
+        ld_rt_reflect(0);
+    }
 }
 
 /* Whether that light was by one ray a pixel: then it has what is close by in it. */

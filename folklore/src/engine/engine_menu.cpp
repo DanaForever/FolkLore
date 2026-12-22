@@ -1786,6 +1786,19 @@ namespace
             {
                 ImGui::TextDisabled("(%s)", rebuiltStatus);
             }
+            changed |= ImGui::Checkbox("Ray traced reflections (water and other mirrors show what is there)",
+                                       &settings.rayTracedReflections);
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("The game's water, molten floors and crystals mirror a painted panorama. With this they also\n"
+                                  "mirror the characters and the things around them, by rays. Needs Ray traced light or Ray\n"
+                                  "traced ambient occlusion on. Applies at once.");
+            }
+            if (settings.rayTracedReflections && settings.rayTracing == EngineSettings::RayTracing::Off &&
+                settings.ambientOcclusion != EngineSettings::AmbientOcclusion::RayTraced)
+            {
+                ImGui::TextDisabled("(needs Ray traced light or Ray traced ambient occlusion)");
+            }
         }
         changed |= ImGui::Checkbox("Soft-edged foliage (smooth grass, leaves and fences, no shimmer)",
                                    &settings.softCutouts);

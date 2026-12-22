@@ -1359,6 +1359,9 @@ namespace
         note("For the ray traced light: every pixel sends rays of its own and DLSS takes out the noise. Finer light and "
              "softer shadows, also under grass and around small things; the ambient occlusion comes with it. Needs DLSS "
              "and Ray traced light. With DLSS at Quality it takes about as long as DLAA does without it.");
+        changed |= ImGui::Checkbox("Ray traced reflections (RTX cards)", &settings.rayTracedReflections);
+        note("Water, molten floors and crystals mirror the characters and the things around them, not only the game's "
+             "painted panorama. Needs Ray traced light or Ray traced ambient occlusion on.");
         changed |= ImGui::Checkbox("Soft-edged foliage (smooth grass, leaves and fences, no shimmer)",
                                    &settings.softCutouts);
         changed |= ImGui::Checkbox("Full-resolution effects (sharp water reflections)", &settings.fullResEffects);

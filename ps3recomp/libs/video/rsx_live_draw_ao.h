@@ -634,6 +634,8 @@ typedef struct {
     u32 first;                        /* ... before the first that is not; 0: there was none yet */
     u32 shadows;                      /* the game's own shadows have begun */
     u32 late;                         /* a good part of the solid draws came after `first` */
+    u32 mirrorAt;                     /* solid draws before the first thing that mirrors was laid over it, + 1; 0: none */
+    u32 shadowsAt;                    /* ... before the game's shadows, + 1 */
 } ld_scene_parts;
 
 typedef struct {
@@ -644,6 +646,7 @@ typedef struct {
     ld_scene_parts scene;             /* so far */
     ld_scene_parts now[4];            /* this frame's scenes */
     ld_scene_parts before[4];         /* ... and the last frame's */
+    int reflects;                     /* the draw about to be made mirrors, over the scene */
 } ld_scene_order;
 
 static ld_scene_order g_ld_scene_order;
@@ -677,6 +680,7 @@ static void ld_scene_ends(void)
 static void ld_scene_follow(u32 target, u32 depthSlot)
 {
     ld_scene_order* order = &g_ld_scene_order;
+    order->reflects = 0;
     if (!ld_rt_on() && ld_ao_radius() <= 0.0f)
     {
         return;
@@ -697,6 +701,7 @@ static void ld_scene_follow(u32 target, u32 depthSlot)
         (!rsx_dsp_reg(&g.rsx, M_COLOR_MASK) || !(rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u)))
     {
         order->scene.shadows = 1;        /* the volumes, or what darkens the picture where they are */
+        order->scene.shadowsAt = order->scene.shadowsAt ? order->scene.shadowsAt : order->scene.solids + 1u;
     }
     if (!rsx_dsp_reg(&g.rsx, M_COLOR_MASK) || !ld_surface_is_scene(g.surfaces[target].w, g.surfaces[target].h))
     {
@@ -707,6 +712,11 @@ static void ld_scene_follow(u32 target, u32 depthSlot)
         if (!order->scene.first && order->surface == target + 1u)
         {
             order->scene.first = order->scene.solids;
+        }
+        order->reflects = order->surface == target + 1u && g.psos[g_ld_current_pso.entry].reflects;
+        if (order->reflects && !order->scene.mirrorAt)
+        {
+            order->scene.mirrorAt = order->scene.solids + 1u;
         }
         return;
     }
@@ -740,6 +750,12 @@ static int ld_scene_unfinished(void)
         return 0;
     }
     const ld_scene_parts* before = &order->before[order->index];
+    /* Water that mirrors does not wait for the game's shadows if nothing solid came between them in the last
+     * frame: rays need the scene's structure, and what is drawn over the water next has to lie over its reflection. */
+    if (order->reflects && before->mirrorAt && before->mirrorAt == before->shadowsAt)
+    {
+        return 0;
+    }
     return (before->shadows && ld_rt_on() && ld_rt_captures()) ||
            ld_scene_lacks(order->scene.solids, before->solids, before->late);
 }

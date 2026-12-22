@@ -2812,6 +2812,124 @@ What 0006 fixes in ps3recomp to make that run:
     LD_CONTACT_VIEW=1 shows the widths (red, as a share of LD_CONTACT_MOST = 8
     screen pixels), near a shadow (green), distance known (blue) and people
     (magenta); LD_CONTACT_LEAST (0.25 screen pixels) is the narrowest edge.
+157. Ray traced reflections, and TEX8 for the reflections there were
+    (patches/0128; ld_rt_take_cube, ld_rt_finish_mirror, ld_rt_targets and
+    ld_rt_reflect in rsx_live_draw_rt.h, rsx_rtgi_reflect.hlsl,
+    rsx_rtgi_reflect in rsx_rtgi.cpp, ld_vs_more_coordinates in
+    rsx_live_draw.c, input_expr in rsx_fp_decompiler.c).
+    First a fault of the port. Every program of the game that mirrors a cube
+    map turns the mirrored view into the world by three directions, TEX5, TEX8
+    and the normal in TEX2, and TEX8 came as zeros: "TC8/TC9/FACING not
+    plumbed" (entry 150's ninth texture coordinate). So every such reflection
+    looked the wrong way. rsx_fp_deliver_more_coordinates(1): a program that
+    reads TEX8 or TEX9 declares both behind the others, and its vertex shader
+    hands them over from o[15] and o[6]; the capture for the rays has a second
+    geometry shader for those. The pool on map 553 shows about twice as much of
+    its panorama (8 -> 18 % of its brightness), the sea's waves on 122-124 are
+    clearer; places without cube maps are as before.
+    ray_traced_reflections = 1 (the default), "Ray traced reflections" in the
+    F1 menu and the launcher, at once: what mirrors a cube map mirrors what is
+    there. The cube maps are painted panoramas of a whole place: nobody and
+    nothing near is in them. It uses the structure of the ray traced light or
+    of the ray traced ambient occlusion and starts neither.
+    A draw whose program looks up one cube map through that mirrored view, over
+    the scene, not a person (ld_rt_reflector_wanted, then ld_rt_take_cube on
+    the text), writes three more pictures behind its own: share, how much of
+    the cube's colour gets into the scene (by calling the game's shader a
+    second time with the cube 0.25 brighter; it is a straight line), blended as
+    the draw is; the record, the ray's direction, the distance and the normal;
+    and taken, share x the cube's colour. After the light one ray a pixel goes
+    through the scene, and the picture changes by share x found - taken. A ray
+    that meets nothing changes nothing: the game's own reflection stays. So it
+    does where it is the brighter one, but for people: with rays alone the pool
+    lost its cyan shimmer to dark rock. What a ray meets has the colour the
+    picture has for that place, where it shows it, else its cell's (entry 148),
+    with the light the probes have for it; full up to 250 units, gone at 600.
+    The game mirrors the view once more along the tangent, which nobody sees in
+    a panorama; the ray does not. The light's extra runs of the game's shader
+    see the cube as black, so that no light is taken for what is a reflection.
+    Order: what mirrors is mostly laid over the solid scene after its last
+    solid thing and before the people's shadows. If nothing solid came between
+    the two in the last frame the scene gets its light right there
+    (ld_scene_unfinished), so that what is drawn over the water later lies over
+    its reflection too.
+    So the pool's water covers the light on what stands in it: Ellen's legs
+    below it are hidden, as in the game without any of this. Before, the light
+    came after the water and painted them on it.
+    If a pipeline with the three pictures cannot be built its draws take one
+    without them from the next frame on ("could not be built with mirrored
+    rays" in the log). All 27 programs that look up a cube map among the 70
+    captured ones that declare one build in every combination (HDR, solid,
+    blended, the capture's).
+    Checked: 0.07 ms of the card's time a frame at 1440p with DLSS Quality,
+    HDR and Ray Reconstruction (the pool of 553), the whole frame 4.0-4.7 ms
+    with and without; no pass refused. With the cube's own colour put in for
+    what the rays find the picture is the game's, on 553 and 568. The pool is
+    clearly better, the molten floor (568) a little, the crystals (629) hardly;
+    the sea (122-124) has nothing near enough to mirror where the saves stand.
+    With occlusion by rays alone, with DLAA, with DLSS off and with frame
+    generation: right. No error from the debug layer. With the pipelines made
+    to fail on purpose, by their text and by the card, the game's reflection
+    stays. 24 more places: seven have something that mirrors,
+    every pipeline is built, nothing else changes; where two 3D pictures are
+    drawn a frame (148) the rays leave it alone, as the light does.
+    Not from this, and older (fixed since, entry 158): on 553 flat sheets and
+    stripes flash for a frame, before this entry as often as after it. The
+    particles' corners (20 bytes each in main memory, vertex programs
+    00bc6b4f, 571bf60a, 5a67d125, 579acf9d) lie 4 to 12 bytes off there: the
+    game has written a later frame's into the same buffer before the renderer
+    has read them.
+    The [rt] line in the log counts them: draws that mirror, without rays,
+    passes, refused. LD_REFLECT_VIEW shows one of: 1 what the rays found, 2 the
+    cube's colour, 3 the share, 4 the direction, 5 the distance, 6 the kind, 7
+    what came out of the picture; 8 puts the cube's colour in for what was
+    found (has to look like the game) and 9 black.
+158. The flashing sheets and stripes of map 553 (the last paragraph but one of
+    entry 157) are gone; patches/0129. Cause: the game keeps its particles'
+    corners in two buffers in main memory and fills one just before each flip,
+    and the renderer reads them when it reaches the draw. The wait in
+    cellGcmSetWaitFlip (GCM_WAITFLIP_DEPTH=1, entry 34) keeps the two apart,
+    but it gave up after 100 turns of Sleep(1), nearly 200 ms. When the
+    renderer stood still for longer (a pipeline compiling, a picture being
+    written; up to 0.56 s in the logs of play) the game went on and wrote the
+    particles of the frame after next over those of a frame not drawn yet:
+    corners 4 to 12 bytes off, for one frame.
+    Now the wait goes on while the commands of more than one flip are unread
+    and the renderer is busy, for up to 1 s by the clock
+    (gcm_waitflip_frame_unread). It ends as before when only the showing is
+    late (what was drawn has been read then), when the drain runs without
+    moving for 150 ms (it waits for the game), and before the first flip is
+    read (the renderer starting). The stall is no shorter; the frame after it
+    is right.
+    Checked with the renderer held before the particles of every 60th frame
+    for 250 ms and of every 90th for 600 ms: 10 of 543 frames overwritten
+    before, none of 523 now. Pictures under a stall of 130 ms every third
+    frame: 9 of 16 with stripes or veils before, none of 16 now. Speed, loading
+    and hitches in two other places (121, 501) as before.
+    Open, older, found while reading this code and not touched: when the
+    renderer starts slowly the game can be more than 31 flips ahead at boot,
+    and the flip numbers read from the markers' five bits then run 32 ahead
+    for the first seconds (the logo movie only). And with frames of more than
+    about 880 KB of commands the ring wraps at every flip; if the renderer is
+    behind then, gcm_ring_make_room can put `put` back to the ring's start over
+    a frame not read yet, and that frame is never drawn (one missing frame, no
+    wrong picture; about 5 in 500,000 in the logs of play).
+159. A rare crash that several threads building pipelines could cause;
+    patches/0130. Found by the Tekken 6 port, which shares this renderer and
+    crashed once in shader_blob_cache_find (its patch138); no crash of
+    Folklore is known to come from it. ID3DBlob counts its users with a plain
+    add (d3dcompiler_47.dll, AddRef: mov eax,[rcx+8]; inc eax; mov
+    [rcx+8],eax), and build_pso runs on the drawing thread and on the pool's,
+    which share the blobs of the shader cache. The AddRef was made under
+    g_ld_shader_cache_lock, the Releases were not. A lost count frees a blob
+    the cache still points to, or keeps one for ever.
+    Now both Releases go through shader_blob_let_go, under the same lock.
+    Checked with six threads on one blob: the count wrong in 3 of 3 rounds
+    before, right in 3 of 3 now. In the game itself, with every job of the pool
+    repeated 15 times: one of two copies crashed before (in build_pso, on a
+    thread of the pool), none of two now. With 3,000 more finds and releases
+    per job: wrong counts and no end of the loading in two of two before (one
+    with a crash report), and all counts right in two of two now.
 
 `run.ps1 -Libsre` runs on Sony's libsre instead, for comparison (entry 62). Locally (stand-in
 data), HLE crashes in `sgx-audio-thr` within 25 s; the real libsre runs on to

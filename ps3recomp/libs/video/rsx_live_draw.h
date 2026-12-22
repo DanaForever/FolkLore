@@ -291,6 +291,13 @@ int rsx_live_draw_get_rtao(const char** status);
  * while it runs; `status`: what it does or lacks. */
 void rsx_live_draw_set_reconstruction(int enabled);
 int rsx_live_draw_get_reconstruction(const char** status);
+/* Mirrored rays (rsx_rtgi_reflect.hlsl): surfaces whose shader looks its
+ * reflection up in a cube map, which nothing that is really there is in, show
+ * what a ray meets there instead: people always, what stands still where it is
+ * brighter than the cube map; where a ray meets nothing the game's own stays.
+ * While the traced light below or the occlusion by rays takes the scene in; it
+ * does not start them. Live. */
+void rsx_live_draw_set_reflections(int enabled);
 
 /* Light by rays (rsx_live_draw_rt.h; NVIDIA RTXGI): 0 off; 1 the light that
  * comes from the sky and off the surfaces around a place, instead of the game's

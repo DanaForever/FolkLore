@@ -88,6 +88,7 @@ void rsx_live_draw_set_rtgi(int level) { (void)level; }
 void rsx_live_draw_set_rtao(int enabled) { (void)enabled; }
 int rsx_live_draw_get_rtao(const char** status) { if (status) *status = "not available here"; return 0; }
 void rsx_live_draw_set_reconstruction(int enabled) { (void)enabled; }
+void rsx_live_draw_set_reflections(int enabled) { (void)enabled; }
 int rsx_live_draw_get_reconstruction(const char** status) { if (status) *status = "Not available"; return 0; }
 int rsx_live_draw_get_rtgi(const char** status) { if (status) *status = "not available here"; return 0; }
 void rsx_live_draw_set_repeat_draws(int e) { (void)e; }
@@ -304,7 +305,10 @@ extern volatile unsigned long long g_yz_auto_start_tick;
 #define RTV_RT_SCENE      (RTV_RT_CELLS + 3)
 /* Contact-hardening shadows: its two textures a quarter as large as the scene. */
 #define RTV_CONTACT_BASE  (RTV_RT_SCENE + 6)
-#define RTV_HEAP_TOTAL    (RTV_CONTACT_BASE + 2)
+/* The mirrored rays' three pictures for each of the two sizes, then views of nothing for draws that have none. */
+#define RTV_RT_MIRROR     (RTV_CONTACT_BASE + 2)
+#define RTV_RT_NOTHING    (RTV_RT_MIRROR + 6)
+#define RTV_HEAP_TOTAL    (RTV_RT_NOTHING + 6)
 #define SRV_TABLE_SIZE   16
 /* Both banks together; each frame gets SRV_BANK_TABLES. */
 #define SRV_RING_TABLES  8192
@@ -462,6 +466,8 @@ typedef struct {
     u8 scene_reader;             /* a replacement shader that is told how the scene it reads was made */
     /* Ray traced light (rsx_live_draw_rt.h). */
     u8 gi_receiver;              /* it draws into the three pictures beside the scene as well */
+    u8 reflects;                 /* ... and into three for the mirrored rays (render_state_t.reflects) */
+    volatile LONG mirror_failed; /* it could not be built with those: its draws take one without them */
     u8 rt_kind;                  /* what it draws: RSX_RTGI_* */
     u8 rt_holes;                 /* some of its pixels may come to nothing */
     u8 rt_flat;                  /* it is lit the same whichever way it faces: plants, the sky */
@@ -777,6 +783,8 @@ static volatile LONG g_ld_requested_rtgi = 0;
 static volatile LONG g_ld_requested_rtao = 0;
 /* Whether it is to be by one ray a pixel and Ray Reconstruction (rsx_live_draw_set_reconstruction). */
 static volatile LONG g_ld_requested_reconstruction = 0;
+/* Whether surfaces that mirror a cube map send rays instead (rsx_live_draw_set_reflections). */
+static volatile LONG g_ld_requested_reflections = 0;
 static u64 g_ld_repeat_hits = 0;
 static volatile LONG g_ld_pso_jobs_pending = 0;
 static volatile LONG g_ld_pso_jobs_done = 0;
@@ -2146,6 +2154,7 @@ typedef struct {
     float draw_scale;
     float draw_scale_x;       /* horizontal scale (ultrawide) */
     u32 gi_receiver;          /* three more targets, for the ray traced light (ld_rt_receiver_wanted) */
+    u32 reflects;             /* ... and three behind those, for mirrored rays (ld_rt_reflector_wanted): LD_RT_REFLECTS_* */
 } render_state_t;
 
 /* Full-resolution effects. Colour surfaces smaller than the canvas stay at
@@ -2843,6 +2852,7 @@ extern volatile u32 g_gcm_perf_flips_shown;
 extern volatile u32 g_gcm_perf_waitflip_timeouts;
 extern u64 gcm_perf_now_ns(void);
 static void ld_rt_new_list(void);   /* rsx_live_draw_rt.h */
+static void ld_rt_reflect(int ends);
 static void ld_flush(ld_flush_reason reason)
 {
 #if defined(YZ_PERF_PROFILE)
@@ -3092,6 +3102,11 @@ int rsx_live_draw_get_rtao(const char** status)
 void rsx_live_draw_set_reconstruction(int enabled)
 {
     InterlockedExchange(&g_ld_requested_reconstruction, enabled ? 1 : 0);
+}
+
+void rsx_live_draw_set_reflections(int enabled)
+{
+    InterlockedExchange(&g_ld_requested_reflections, enabled ? 1 : 0);
 }
 
 static int ld_dlss_reconstruct_status(const char** status);
@@ -6430,6 +6445,7 @@ static int ld_blit_gpu(u32 src_loc, u32 src_abs, u32 src_pitch,
 int rsx_live_draw_blit(u32 src_loc, u32 src_abs, u32 src_pitch,
                        u32 dst_loc, u32 dst_abs, u32 dst_pitch, u32 w, u32 h)
 {
+    if (g.ready) ld_rt_reflect(0);
     const int r = ld_blit_gpu(src_loc, src_abs, src_pitch, dst_loc, dst_abs, dst_pitch, w, h);
     if (s_csv_file && s_csv_gate_open) {
         fprintf(s_csv_file, "#blit,%u,%u:0x%X/%u,%u:0x%X/%u,%ux%u,gpu=%d\n", g_ld_frames,
@@ -6479,6 +6495,7 @@ int rsx_live_draw_resolve_blit(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds, 
                                u32 out_x, u32 out_y, u32 out_w, u32 out_h)
 {
     if (!g.ready || !src_pitch || !dst_pitch || ds != dt || ds < 0x100000u) return 0;
+    ld_rt_reflect(0);
     /* Source surface and the rect's guest position inside it. */
     /* The CLOSEST base at or below the address: surfaces' guest ranges
      * overlap (a stale surface at 0x0 "contains" 0x12804 too), and taking the
@@ -7223,6 +7240,10 @@ static u64 ld_hash_structural_render_state(
     {
         LD_HASH_RENDER_FIELD(gi_receiver);
     }
+    if (state->reflects)
+    {
+        LD_HASH_RENDER_FIELD(reflects);
+    }
 #undef LD_HASH_RENDER_FIELD
     return hash;
 }
@@ -7321,6 +7342,19 @@ static void shader_blob_cache_insert_accounted(
     (void)stage;
     (void)hash_seen;
 #endif
+}
+
+/* build_pso is done with a blob, which the cache holds as well. The compiler's
+ * blobs count their users with a plain add (d3dcompiler_47.dll: load, add one,
+ * store), and build_pso runs on several threads: a count that was lost between
+ * two of them frees a blob the cache still points to. So every AddRef and every
+ * Release of a cached blob is made under g_ld_shader_cache_lock (but for the
+ * cache's own at the end, when no worker is left). */
+static void shader_blob_let_go(ID3DBlob* blob)
+{
+    AcquireSRWLockExclusive(&g_ld_shader_cache_lock);
+    blob->lpVtbl->Release(blob);
+    ReleaseSRWLockExclusive(&g_ld_shader_cache_lock);
 }
 
 static void shader_blob_cache_release(shader_blob_cache_t* cache)
@@ -7591,6 +7625,7 @@ static void ld_keep_failed_texts(const char* vertexText, u64 vertexHash, const c
             (unsigned long long)vertexHash, (unsigned long long)pixelHash, folder);
 }
 
+static void ld_rt_apply_mirror(D3D12_GRAPHICS_PIPELINE_STATE_DESC* description);
 static void ld_rt_apply_targets(D3D12_GRAPHICS_PIPELINE_STATE_DESC* description,
                                 const render_state_t* state);   /* rsx_live_draw_rt.h */
 static ID3D12PipelineState* build_pso(
@@ -7749,7 +7784,8 @@ static ID3D12PipelineState* build_pso(
         }
         ld_keep_failed_texts(vs_hlsl, vs_hash, ps_hlsl, ps_hash);
         if (err) err->lpVtbl->Release(err);
-        vs->lpVtbl->Release(vs); return NULL;
+        shader_blob_let_go(vs);
+        return NULL;
     }
     if (err) {
         err->lpVtbl->Release(err);
@@ -7787,6 +7823,10 @@ static ID3D12PipelineState* build_pso(
     {
         ld_rt_apply_targets(&pd, rs);
     }
+    if (rs->reflects)
+    {
+        ld_rt_apply_mirror(&pd);
+    }
     pd.SampleDesc.Count = 1;
     ID3D12PipelineState* pso = NULL;
 #if defined(YZ_PERF_PROFILE)
@@ -7814,7 +7854,8 @@ static ID3D12PipelineState* build_pso(
         else
             ld_keep_failed_texts(vs_hlsl, vs_hash, ps_hlsl, ps_hash);
     }
-    vs->lpVtbl->Release(vs); ps->lpVtbl->Release(ps);
+    shader_blob_let_go(vs);
+    shader_blob_let_go(ps);
     return SUCCEEDED(hr) ? pso : NULL;
 }
 
@@ -7928,12 +7969,14 @@ static ID3D12PipelineState* build_pso(
     const char* vs_hlsl, const char* ps_hlsl, const render_state_t* rs,
     const rsx_vertex_layout_plan* masked_layout, int packed_offsets);
 
+static void ld_pso_note_mirror(u32 index, int reflects, const ID3D12PipelineState* pipeline);
 static void ld_pso_job_finish(ld_pso_job* job)
 {
     ID3D12PipelineState* pipeline = build_pso(
         job->vertexSource, job->pixelSource, &job->renderState,
         job->hasLayout ? &job->layout : NULL, job->packedPayload);
     InterlockedExchangePointer((PVOID volatile*)&g.psos[job->entryIndex].pso, pipeline);
+    ld_pso_note_mirror(job->entryIndex, job->renderState.reflects != 0u, pipeline);
     InterlockedExchange(&g.psos[job->entryIndex].pending, 0);
     InterlockedExchangePointer((PVOID volatile*)&g.psos[job->entryIndex].velocity_pso,
                                ld_dlss_build_velocity_pso(job->vertexSource, &job->renderState,
@@ -8299,6 +8342,35 @@ static int ld_float_output(char* hlsl, size_t capacity, const render_state_t* rs
     memcpy(hlsl, prefix, prefixLength);
     memcpy(hlsl + prefixLength + length, suffix, suffixLength + 1u);
     return 0;
+}
+
+/* A pixel shader that reads TEX8 or TEX9 (both are declared then) gets them from
+ * the vertex shader: the RSX's output registers 15 and 6. The game's mirrored
+ * views take the third of their three directions from TEX8. 0: no room. */
+static int ld_vs_more_coordinates(char* vertexText, size_t capacity, const char* pixelText)
+{
+    static const char declared[] = "float4 t7:TEXCOORD7;\n";
+    static const char written[] = "Out.t7=o[14];\n";
+    static const char more[] = "    Out.t8=o[15]; Out.t9=o[6];\n";
+    if (!strstr(pixelText, "tc8:TEXCOORD8"))
+    {
+        return 1;
+    }
+    const char* const after[2] = {written, declared};
+    const char* const text[2] = {more, k_ld_vs_more_outputs};
+    for (u32 step = 0; step < 2; step++)
+    {
+        char* place = strstr(vertexText, after[step]);
+        const size_t length = strlen(text[step]);
+        if (!place || strlen(vertexText) + length + 1u > capacity)
+        {
+            return 0;
+        }
+        place += strlen(after[step]);
+        memmove(place + length, place, strlen(place) + 1u);
+        memcpy(place, text[step], length);
+    }
+    return 1;
 }
 
 /* ---------------------------------------------------------------------------
@@ -8806,6 +8878,23 @@ static const char* ld_shader_text_folder(u32 found, u64* textKey)
 
 /* The current draw gets a pipeline that was made before. NULL: it is still
  * being compiled (ld_pso_job). */
+/* Whether the pipeline of this key was to have the mirrored rays' pictures and could not be built with them. */
+static int ld_pso_mirror_failed(u64 key)
+{
+    const u32 index = ld_pso_index_find(key);
+    return index != UINT32_MAX && InterlockedCompareExchange(&g.psos[index].mirror_failed, 0, 0) != 0;
+}
+
+/* Its draws are left out of this frame and have the game's own reflection from the next one on. */
+static void ld_pso_note_mirror(u32 index, int reflects, const ID3D12PipelineState* pipeline)
+{
+    if (reflects && !pipeline)
+    {
+        fprintf(stderr, "[rt] pipeline %u could not be built with mirrored rays: the game's own reflection instead\n", index);
+        InterlockedExchange(&g.psos[index].mirror_failed, 1);
+    }
+}
+
 static ID3D12PipelineState* ld_use_pso(u32 index)
 {
     const psocache_t* entry = &g.psos[index];
@@ -8933,6 +9022,7 @@ static ID3D12PipelineState* get_pso(
         rsx_dsp_surface receiver;
         rsx_dsp_get_surface(&g.rsx, &receiver);
         rs.gi_receiver = (u32)ld_rt_receiver_wanted(&rs, receiver.clip_w, receiver.clip_h);
+        rs.reflects = ld_rt_reflector_wanted(&rs, receiver.clip_w, receiver.clip_h, cube_mask, fp_uc, fp_size);
     }
     if (g_ld_probe_variant == 1)
     {
@@ -9063,12 +9153,21 @@ static ID3D12PipelineState* get_pso(
         key = fnv1a(
             &packed_payload, sizeof(packed_payload), key);
     }
-    if (ld_fp_constants_buffered())
-        key = ld_hash_structural_render_state(&rs, key);
-    else
-        key = fnv1a(&rs, sizeof(rs), key);
-    key = fnv1a(&rs.draw_scale, sizeof(rs.draw_scale), key);
-    key = fnv1a(&rs.draw_scale_x, sizeof(rs.draw_scale_x), key);
+    const u64 programKey = key;
+    for (;;)
+    {
+        if (ld_fp_constants_buffered())
+            key = ld_hash_structural_render_state(&rs, programKey);
+        else
+            key = fnv1a(&rs, sizeof(rs), programKey);
+        key = fnv1a(&rs.draw_scale, sizeof(rs.draw_scale), key);
+        key = fnv1a(&rs.draw_scale_x, sizeof(rs.draw_scale_x), key);
+        if (!rs.reflects || !ld_pso_mirror_failed(key))
+        {
+            break;
+        }
+        rs.reflects = 0;             /* the game's own reflection */
+    }
 #if defined(YZ_PERF_PROFILE)
     ld_profile_note_fp_variants(
         fp_uc, fp_size, fp_ctrl_key, cube_mask, &rs);
@@ -9177,6 +9276,10 @@ static ID3D12PipelineState* get_pso(
                 convolution_kernels, cube_mask) < 0)
             fi = -1;
     }
+    if (vi > 0 && fi > 0 && !ld_vs_more_coordinates(vs_hlsl, sizeof(vs_hlsl), ps_hlsl))
+    {
+        fi = -1;
+    }
     if (fi > 0 && zetaAliasMask)
     {
         const int aliasSites = rsx_fp_apply_zeta_alias(ps_hlsl, sizeof(ps_hlsl), zetaAliasMask, cube_mask);
@@ -9274,6 +9377,15 @@ static ID3D12PipelineState* get_pso(
             lit.kind = RSX_RTGI_WORLD;   /* no bones: a thing, if one without an ambient colour */
         }
     }
+    const u32 mirrorKind = rs.reflects;
+    if (rs.reflects)
+    {
+        /* The key keeps it, so the draw finds this pipeline again. Not for people: their gloss is not this. */
+        const int people = lit.kind == RSX_RTGI_PERSON || strstr(vs_hlsl, "vp_c[(") != NULL;
+        rs.reflects = fi > 0 && vi > 0 && !people &&
+                              ld_rt_take_cube(ps_hlsl, sizeof(ps_hlsl), rsx_fp_texture_units(fp_uc, fp_size) & cube_mask)
+                          ? mirrorKind : 0u;
+    }
     if (fi > 0 && ld_scale_wpos(ps_hlsl, sizeof(ps_hlsl), rs.draw_scale, rs.draw_scale_x) < 0)
         fi = -1;
     if (fi > 0 && rs.rt_fp16 && rs.alpha_ref_format != RSX_SURFACE_FMT_F_W16Z16Y16X16 &&
@@ -9283,7 +9395,11 @@ static ID3D12PipelineState* get_pso(
                 (unsigned long long)live_legacy_pso_key());
         fi = -1;
     }
-    if (fi > 0 && rs.gi_receiver && !ld_rt_finish_shader(ps_hlsl, sizeof(ps_hlsl), &lit, !rs.rt_fp16))
+    if (fi > 0 && rs.gi_receiver && !ld_rt_finish_shader(ps_hlsl, sizeof(ps_hlsl), &lit, !rs.rt_fp16, rs.reflects != 0u))
+    {
+        fi = -1;
+    }
+    if (fi > 0 && rs.reflects && !ld_rt_finish_mirror(ps_hlsl, sizeof(ps_hlsl), rs.gi_receiver != 0u, !rs.rt_fp16))
     {
         fi = -1;
     }
@@ -9295,6 +9411,8 @@ static ID3D12PipelineState* get_pso(
     g.psos[entryIndex].capture_pso = NULL;
     g.psos[entryIndex].text_key = textKey;
     g.psos[entryIndex].gi_receiver = (u8)(rs.gi_receiver != 0u);
+    g.psos[entryIndex].reflects = (u8)rs.reflects;
+    g.psos[entryIndex].mirror_failed = 0;
     g.psos[entryIndex].rt_kind = (u8)lit.kind;
     g.psos[entryIndex].rt_holes = (u8)(rs.gi_receiver && strstr(ps_hlsl, "discard") != NULL);
     g.psos[entryIndex].rt_flat = (u8)lit.flat;
@@ -9337,11 +9455,16 @@ static ID3D12PipelineState* get_pso(
             pso = build_pso(
                 vs_hlsl, ps_hlsl, &rs, masked_layout, packed_payload);
             g.psos[entryIndex].pso = pso;
+            ld_pso_note_mirror(entryIndex, rs.reflects != 0u, pso);
             g.psos[entryIndex].velocity_pso =
                 ld_dlss_build_velocity_pso(vs_hlsl, &rs, masked_layout, packed_payload);
             g.psos[entryIndex].capture_pso =
                 ld_rt_build_capture_pso(vs_hlsl, ps_hlsl, &rs, masked_layout, packed_payload);
         }
+    }
+    else
+    {
+        ld_pso_note_mirror(entryIndex, mirrorKind != 0u, NULL);       /* no room in its text, maybe */
     }
     g.n_psos++;
     ld_pso_index_insert(key, entryIndex);
@@ -12922,9 +13045,9 @@ typedef struct {
     D3D12_GPU_DESCRIPTOR_HANDLE samplerTable;
     D3D12_GPU_DESCRIPTOR_HANDLE vertexTextureTable;
     u32 vertexTextureMask;
-    D3D12_CPU_DESCRIPTOR_HANDLE renderTargets[4];
+    D3D12_CPU_DESCRIPTOR_HANDLE renderTargets[8];
     u32 renderTargetCount;
-    u32 boundTargets;                   /* with the three of the ray traced light */
+    u32 boundTargets;                   /* with those of the ray traced light and the mirrored rays */
     u64 shape;                          /* ld_rt_shape */
     u32 targets[4];
     D3D12_CPU_DESCRIPTOR_HANDLE depthStencil;
@@ -13483,6 +13606,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
         g_ld_stats.group_drop_surface++;
         return;
     }
+    ld_rt_reflect_before(target);
     if (!ld_dlss_sync_twin(target))
     {
         return;
@@ -13977,6 +14101,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     if (lightStep)
     {
         ld_rt_take_step();
+        ld_rt_reflect(0);             /* before the occlusion, which darkens it as it did the game's */
     }
     if (occlusionStep)
     {
@@ -14065,15 +14190,15 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
         }
     }
     ld_fg_before_draw(target, n_mrt, current_zslot);
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[4];
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[8];
     u32 boundTargets = n_mrt;
     {
         rtvs[0] = rtv;
         for (u32 r = 1; r < n_mrt; r++)
             rtvs[r] = rtv_handle(LD_SWAP_BUFFERS + mrt[r]);
-        if (n_mrt == 1u && ld_rt_targets(target, rtvs))
+        if (n_mrt == 1u)
         {
-            boundTargets = 4u;
+            boundTargets = ld_rt_targets(target, current_zslot, rtvs);
         }
         g.list->lpVtbl->OMSetRenderTargets(g.list, boundTargets, rtvs, FALSE,
                                            have_dsv ? &dsv : NULL);
@@ -14383,10 +14508,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                 repeat->renderTargetCount = n_mrt;
                 repeat->boundTargets = boundTargets;
                 repeat->shape = shape;
-                repeat->renderTargets[0] = rtv;
-                repeat->renderTargets[1] = rtvs[1];
-                repeat->renderTargets[2] = rtvs[2];
-                repeat->renderTargets[3] = rtvs[3];
+                memcpy(repeat->renderTargets, rtvs, boundTargets * sizeof(rtvs[0]));
                 repeat->targets[0] = target;
                 for (u32 targetIndex = 1; targetIndex < n_mrt; targetIndex++)
                 {
@@ -14520,6 +14642,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
 {
     (void)user; (void)r;
     if (g_ld_movie_mode && !ld_movie_composite_ui_enabled()) return;
+    ld_rt_reflect(0);
     ld_fg_note_drawing();
     g_ld_stats.clears++;
     u32 target = LD_INVALID_SURFACE;
@@ -18134,6 +18257,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
         }
     }
 
+    rsx_fp_deliver_more_coordinates(1);
     ld_rt_start();
     if (make_root_signature() != 0 ||
         make_depth_snapshot_pipeline() != 0)
@@ -19114,6 +19238,7 @@ static void ld_vertex_diag_emit(const char* reason, int dump_surface)
 void rsx_live_draw_present(u32 buffer_id)
 {
     if (!g.ready) return;
+    ld_rt_reflect(1);
 
     /* LD_SURF_DUMP=<dir>: dump EVERY live surface once, with its non-black
      * count, at LD_SURF_DUMP_FRAME (default 1200).

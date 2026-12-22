@@ -267,6 +267,7 @@ if(WIN32 AND PS3RECOMP_RTXGI_SDK)
     rtgi_shader(light "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_light.hlsl" main)
     rtgi_shader(occlude "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_occlude.hlsl" main)
     rtgi_shader(contact "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_contact.hlsl" main)
+    rtgi_shader(reflect "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_reflect.hlsl" main)
     set(RTGI_SOURCES "${RTXGI_DIR}/src/Math.cpp" "${RTXGI_DIR}/src/ddgi/DDGIVolume.cpp"
         "${RTXGI_DIR}/src/ddgi/gfx/DDGIVolume_D3D12.cpp")
     set_source_files_properties(${RTGI_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")  # upstream code

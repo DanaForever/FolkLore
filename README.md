@@ -111,6 +111,9 @@ be turned back to the original.
   RTXGI): each place lit by what is around it instead of by one colour
   everywhere, and real shadows from the sun and the moon. On RTX cards with
   **DLSS Ray Reconstruction**: rays from every pixel, and finer light for it.
+- **Ray traced reflections** (the same cards and builds): water, molten floors
+  and crystals mirror the characters and the things around them, not only the
+  game's painted panorama.
 - **Resolution**: up to 3x the PS3's 1280×720, borderless fullscreen.
 - **Ultrawide**: 21:9, 32:9 or your display's shape, with a wider field of
   view rather than a stretched picture; the map and gauges move out to the
@@ -612,6 +615,12 @@ saved to `folklore_settings.ini`.
     costs more; with *DLSS* at *Quality* a frame takes about as long as with
     *DLAA* without it. Applies at once. Comic pages and rooms whose light is
     painted on look as they do without it.
+  - *Ray traced reflections* (on by default, with *Ray traced light* or *Ray
+    traced* ambient occlusion on; in rooms whose light is painted on, with
+    the latter): water, molten floors and crystals mirror a painted panorama
+    in this game, with nobody in it. With this they also mirror the
+    characters and the things around them, by rays; the panorama stays where
+    it is brighter or nothing stands in the way. Applies at once.
   - *Soft-edged foliage* (on by default): grass, leaves and fences are
     cut-out textures, kept or dropped pixel by pixel, so their edges are
     stair-stepped and thin parts flicker in and out as they move. With this

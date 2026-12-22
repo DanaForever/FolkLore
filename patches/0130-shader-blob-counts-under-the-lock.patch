@@ -1,0 +1,43 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -7344,6 +7344,19 @@
+ #endif
+ }
+ 
++/* build_pso is done with a blob, which the cache holds as well. The compiler's
++ * blobs count their users with a plain add (d3dcompiler_47.dll: load, add one,
++ * store), and build_pso runs on several threads: a count that was lost between
++ * two of them frees a blob the cache still points to. So every AddRef and every
++ * Release of a cached blob is made under g_ld_shader_cache_lock (but for the
++ * cache's own at the end, when no worker is left). */
++static void shader_blob_let_go(ID3DBlob* blob)
++{
++    AcquireSRWLockExclusive(&g_ld_shader_cache_lock);
++    blob->lpVtbl->Release(blob);
++    ReleaseSRWLockExclusive(&g_ld_shader_cache_lock);
++}
++
+ static void shader_blob_cache_release(shader_blob_cache_t* cache)
+ {
+     for (u32 i = 0; i < cache->count; i++) {
+@@ -7771,7 +7784,8 @@
+         }
+         ld_keep_failed_texts(vs_hlsl, vs_hash, ps_hlsl, ps_hash);
+         if (err) err->lpVtbl->Release(err);
+-        vs->lpVtbl->Release(vs); return NULL;
++        shader_blob_let_go(vs);
++        return NULL;
+     }
+     if (err) {
+         err->lpVtbl->Release(err);
+@@ -7840,7 +7854,8 @@
+         else
+             ld_keep_failed_texts(vs_hlsl, vs_hash, ps_hlsl, ps_hash);
+     }
+-    vs->lpVtbl->Release(vs); ps->lpVtbl->Release(ps);
++    shader_blob_let_go(vs);
++    shader_blob_let_go(ps);
+     return SUCCEEDED(hr) ? pso : NULL;
+ }
+ 

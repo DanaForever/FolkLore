@@ -693,6 +693,7 @@ void cellGcmSetFlipMode(u32 mode)
 }
 
 static u32 s_fifo_getoff;   /* tentative: defined below */
+static volatile u32 s_drain_passes;   /* likewise */
 
 /* True when every flip the drain could still reach is already on screen and
  * the drain has executed everything the guest has published (get == put):
@@ -710,6 +711,48 @@ static int gcm_waitflip_only_unsubmitted(int depth)
     }
     const u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
     return s_fifo_getoff == put;
+}
+
+/* How long commands the drain has not read yet may hold the guest in WaitFlip
+ * (the longest stall seen in play was 0.6 s)... */
+#define GCM_WAITFLIP_UNREAD_CAP_MS 1000
+/* ...and when the drain counts as parked, not busy: that long, and that many
+ * passes, without moving (as for the ring, GCM_RING_STALL_MS). */
+#define GCM_WAITFLIP_PARKED_MS 150
+#define GCM_WAITFLIP_PARKED_PASSES 8
+
+/* Where the drain stood when it last moved during this wait. */
+typedef struct
+{
+    u32 drainedEa;
+    u32 passes;
+    int atMs;
+} gcm_waitflip_progress;
+
+/* True while the commands of more than depth flips are unread and the drain is
+ * merely busy: the present thread is compiling a pipeline, say. The guest must
+ * not go on then. A title keeps its dynamic vertices in depth + 1 buffers and
+ * fills the oldest one next, and the drain reads vertices when it reaches the
+ * draw: let go after 100 ms, Folklore wrote the particles of the next frame
+ * over those of one still to be drawn, and flat stripes and veils flashed
+ * after every stall. A drain that runs pass after pass without moving waits
+ * for something only the guest will write, and before the first flip is read
+ * the renderer is still starting: neither holds the guest. */
+static int gcm_waitflip_frame_unread(int depth, int heldMs, gcm_waitflip_progress* progress)
+{
+    const u32 drainedEa = g_gcm_fifo_drained_ea;
+    if (drainedEa != progress->drainedEa)
+    {
+        progress->drainedEa = drainedEa;
+        progress->passes = s_drain_passes;
+        progress->atMs = heldMs;
+    }
+    if (s_flips_drained == 0 || (s32)(s_flips_issued - s_flips_drained) <= depth)
+    {
+        return 0;
+    }
+    return heldMs - progress->atMs < GCM_WAITFLIP_PARKED_MS ||
+           (u32)(s_drain_passes - progress->passes) < GCM_WAITFLIP_PARKED_PASSES;
 }
 
 /* The renderer's frame limiter, when it has one (NVIDIA Reflex, with frame
@@ -767,8 +810,16 @@ static void gcm_wait_flip(void)
               const u64 waitBegin = gcm_perf_now_ns();
               int waited = 0;
               int unsubmitted = 0;
-              while (waited < 100 && (int)(s_flips_issued - s_flips_shown) > depth)
+              gcm_waitflip_progress progress = {g_gcm_fifo_drained_ea, s_drain_passes, 0};
+              while ((int)(s_flips_issued - s_flips_shown) > depth)
               {
+                  /* By the clock: a Sleep(1) takes nearly 2 ms. */
+                  const int heldMs = (int)((gcm_perf_now_ns() - waitBegin) / 1000000u);
+                  const int unread = gcm_waitflip_frame_unread(depth, heldMs, &progress);
+                  if (waited >= 100 && (!unread || heldMs >= GCM_WAITFLIP_UNREAD_CAP_MS))
+                  {
+                      break;
+                  }
                   if (gcm_waitflip_only_unsubmitted(depth))
                   {
                       unsubmitted = 1;
@@ -789,7 +840,7 @@ static void gcm_wait_flip(void)
                   }
                   return;
               }
-              /* 100 ms with no flip reaching the screen: the renderer is
+              /* No flip reached the screen in all that time: the renderer is
                * stalled. Let the game go on, and count it ([fps] line). The
                * flip counters cannot drift apart any more (the markers are
                * numbered), so nothing is forced: `shown` only catches up with
@@ -802,7 +853,7 @@ static void gcm_wait_flip(void)
                   {
                       timeoutReports++;
                       fprintf(stderr, "[gcm] WaitFlip: no flip shown in %d ms (issued=%u drained=%u shown=%u)\n",
-                              waited, s_flips_issued, s_flips_drained, s_flips_shown);
+                              (int)((gcm_perf_now_ns() - waitBegin) / 1000000u), s_flips_issued, s_flips_drained, s_flips_shown);
                   }
                   if ((s32)(s_flips_drained - s_flips_shown) > 0)
                   {
