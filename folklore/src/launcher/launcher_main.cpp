@@ -70,6 +70,12 @@ namespace
     const ImVec4 kWarning(1.0f, 0.765f, 0.400f, 1.0f);
     const ImVec4 kBad(1.0f, 0.502f, 0.451f, 1.0f);
 
+    /* The display's scale (its DPI / 96), set once at the start. The fonts
+     * are made at their size for it and the style is scaled by it, so a
+     * size a page gives in pixels at 100 % is multiplied by it. (ImGui's
+     * io.FontGlobalScale is not it: that stays 1.) */
+    float uiScale = 1.0f;
+
     /* ---- Direct3D ------------------------------------------------------- */
 
     ID3D11Device* device = nullptr;
@@ -721,7 +727,7 @@ namespace
     /* A combo over a list of labels; true when the choice changed. */
     bool choice(const char* label, int* index, const std::vector<const char*>& options, float width = 320.0f)
     {
-        ImGui::SetNextItemWidth(width * ImGui::GetIO().FontGlobalScale);
+        ImGui::SetNextItemWidth(width * uiScale);
         bool changed = false;
         const int current = std::clamp(*index, 0, (int)options.size() - 1);
         if (ImGui::BeginCombo(label, options[(size_t)current]))
@@ -763,7 +769,7 @@ namespace
         bool changed = false;
         ImGui::PushID(label);
         ImGui::TextUnformatted(label);
-        ImGui::SetNextItemWidth(-130.0f);
+        ImGui::SetNextItemWidth(-130.0f * uiScale);
         char buffer[MAX_PATH * 2] = {};
         std::snprintf(buffer, sizeof(buffer), "%s", folder->c_str());
         if (ImGui::InputTextWithHint("##path", "(not chosen)", buffer, sizeof(buffer)))
@@ -929,7 +935,7 @@ namespace
      * and Use. True when the player chose it (Use, or a click on the card). */
     bool drawSaveSlotCard(const SaveSlot& slot, bool inUse)
     {
-        const float scale = ImGui::GetIO().FontGlobalScale;
+        const float scale = uiScale;
         const float pictureWidth = 208.0f * scale;
         const float pictureHeight = 114.0f * scale;
         const float padding = 10.0f * scale;
@@ -940,7 +946,7 @@ namespace
                               inUse ? ImVec4(0.29f, 0.14f, 0.26f, 0.96f) : ImVec4(0.15f, 0.09f, 0.19f, 0.92f));
         ImGui::PushStyleColor(ImGuiCol_Border, inUse ? kAccent : ImVec4(0.27f, 0.18f, 0.32f, 1.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f * scale);
-        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, inUse ? 2.0f : 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, (inUse ? 2.0f : 1.0f) * scale);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padding, padding));
         /* As tall as its contents: the picture, or the text when that is
          * taller (Windows' fonts at a high display scale make it so, and a
@@ -1220,7 +1226,7 @@ namespace
             }
             return changed;
         }
-        const float sliderWidth = 320.0f * ImGui::GetIO().FontGlobalScale;
+        const float sliderWidth = 320.0f * uiScale;
         char label[128];
 
         bool paperWhiteAutomatic = settings.hdrPaperWhiteNits == 0;
@@ -1322,7 +1328,7 @@ namespace
             }
         }
         changed |= enumChoice("Texture detail", &settings.textureDetail, {"Original (the PS3's)", "Sharper", "Sharpest"});
-        ImGui::SetNextItemWidth(320.0f * ImGui::GetIO().FontGlobalScale);
+        ImGui::SetNextItemWidth(320.0f * uiScale);
         changed |= ImGui::SliderInt("Sharpening", &settings.sharpening, 0, 100, "%d%%");
         changed |= drawHdrSettings(settings);
         changed |= ImGui::Checkbox("High-resolution textures (texture pack in textures\\replace)", &settings.texturePack);
@@ -1341,7 +1347,11 @@ namespace
         changed |= enumChoice("Bloom", &settings.bloom, {"Original (the PS3's)", "Smooth (no flicker)"});
         changed |= enumChoice("Id souls", &settings.idSouls,
                               {"Original (static)", "Smooth (soft shimmer)", "Clear (no pattern)"});
-        changed |= enumChoice("Shadows", &settings.shadows, {"Original (hard)", "Soft", "Softer"});
+        changed |= enumChoice("Shadows", &settings.shadows,
+                              {"Original (hard)", "Soft", "Softer", "Contact-hardening (RTX cards)"});
+        note("Contact-hardening: sharp where characters touch the ground, softer the farther the shadow falls, by rays "
+             "through the scene. Needs an RTX card with Ray traced light or Ray traced ambient occlusion on (in rooms "
+             "whose light is painted on, Ray traced ambient occlusion); otherwise it looks like Softer.");
         changed |= enumChoice("Ambient occlusion", &settings.ambientOcclusion, {"Off", "Subtle", "Strong", "XeGTAO (Intel's)", "Ray traced (RTX cards)"});
         changed |= enumChoice("Ray traced light (RTX cards)", &settings.rayTracing,
                               {"Off", "Global illumination (NVIDIA RTXGI)", "Global illumination and shadows"});
@@ -1420,7 +1430,7 @@ namespace
             }
             if (settings.hudLayout == EngineSettings::HudLayout::Edges)
             {
-                ImGui::SetNextItemWidth(320.0f * ImGui::GetIO().FontGlobalScale);
+                ImGui::SetNextItemWidth(320.0f * uiScale);
                 changed |= ImGui::SliderInt("How far out", &settings.hudEdge, 0, 100, "%d%%");
             }
         }
@@ -1454,7 +1464,7 @@ namespace
             bindingCapture.action = -1;
             return changed;
         }
-        const float sliderWidth = 320.0f * ImGui::GetIO().FontGlobalScale;
+        const float sliderWidth = 320.0f * uiScale;
         changed |= ImGui::Checkbox("Mouse turns the camera", &settings.mouseCamera);
         if (settings.mouseCamera)
         {
@@ -1475,7 +1485,7 @@ namespace
         const int wheelNotches = engineInputCaptureActive(bindingCapture) ? (wheel > 0.0f ? 1 : (wheel < 0.0f ? -1 : 0))
                                                                           : 0;
         changed |= engineInputDrawBindings(settings.inputBindings, bindingCapture, wheelNotches,
-                                           150.0f * ImGui::GetIO().FontGlobalScale);
+                                           150.0f * uiScale);
         ImGui::Spacing();
         if (ImGui::Button("Reset bindings to defaults"))
         {
@@ -1853,9 +1863,20 @@ namespace
             return 0;
         case WM_GETMINMAXINFO:
         {
+            /* 900 x 600 at 100 %, at the display's scale, but never larger
+             * than the work area of the window's screen. */
             MINMAXINFO* limits = (MINMAXINFO*)longParam;
-            limits->ptMinTrackSize.x = 900;
-            limits->ptMinTrackSize.y = 600;
+            LONG minimumWidth = (LONG)(900.0f * uiScale);
+            LONG minimumHeight = (LONG)(600.0f * uiScale);
+            MONITORINFO monitor = {};
+            monitor.cbSize = sizeof(monitor);
+            if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor))
+            {
+                minimumWidth = std::min(minimumWidth, monitor.rcWork.right - monitor.rcWork.left);
+                minimumHeight = std::min(minimumHeight, monitor.rcWork.bottom - monitor.rcWork.top);
+            }
+            limits->ptMinTrackSize.x = minimumWidth;
+            limits->ptMinTrackSize.y = minimumHeight;
             return 0;
         }
         case WM_SYSCOMMAND:
@@ -1898,6 +1919,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previousInstance, LPSTR command
 
     const UINT systemDpi = GetDpiForSystem();
     const float scale = systemDpi > 0 ? (float)systemDpi / 96.0f : 1.0f;
+    uiScale = scale;
     const int windowWidth = (int)(1280.0f * scale);
     const int windowHeight = (int)(800.0f * scale);
     RECT workArea = {};

@@ -159,6 +159,7 @@ typedef struct {
     float clipToWorld[3][4];
     double back[4][4];                /* the same, in double */
     float transform[8];               /* the viewport transform, with the jitter */
+    float depthToDistance[2];         /* rsx_rtgi_frame.depthToDistance of the last run */
     float lastEye[3];
     float lastAhead[3];
     int lastEyeValid;
@@ -2055,7 +2056,8 @@ static void ld_rt_after_draw(int indexed, u32 count, u64 shape)
     const int reversed = ((rsx_dsp_reg(&g.rsx, M_CULL_FACE) == 0x0404u) != (rsx_dsp_reg(&g.rsx, M_FRONT_FACE) == 0x0900u));
     const u32 flags = (cull ? 0u : RSX_RTGI_TWO_SIDED) | (entry->rt_holes ? RSX_RTGI_HOLES : 0u) |
                       (blend ? RSX_RTGI_BLENDED : 0u) | (cull && reversed ? RSX_RTGI_REVERSED : 0u) |
-                      (entry->rt_flat && entry->rt_holes ? RSX_RTGI_LEAVES : 0u);
+                      (entry->rt_flat && entry->rt_holes ? RSX_RTGI_LEAVES : 0u) |
+                      (entry->rt_kind == RSX_RTGI_PERSON ? RSX_RTGI_PEOPLE : 0u);
 
     int skinned = 1;
     const u32(*rows)[4] = ld_rt_rows(&skinned);
@@ -2569,6 +2571,7 @@ static void ld_rt_take_step(void)
     const float along = (rows[2][0] * rows[3][0] + rows[2][1] * rows[3][1] + rows[2][2] * rows[3][2]) / square;
     frame.depthToDistance[0] = along * rt->transform[2] + rt->transform[6];
     frame.depthToDistance[1] = (rows[2][3] - along * rows[3][3]) * rt->transform[2];
+    memcpy(rt->depthToDistance, frame.depthToDistance, sizeof(rt->depthToDistance));
     memcpy(frame.ambient, rt->ambientNow, sizeof(frame.ambient));
     frame.view = (u32)ld_ao_option("LD_RTGI_VIEW", 0.0f);
     frame.turn = ld_surface_dlss_sized(scene) ? g_ld_dlss.jitterPhase : 0u;      /* DLSS gathers the frames */
@@ -2753,6 +2756,230 @@ static int ld_rt_casts_shadows(void)
 {
     const ld_rt_state* rt = &g_ld_rt;
     return ld_rt_on() && rt->shadows && rt->outcome == LD_AO_APPLIED && rt->frame == g_ld_frames;
+}
+
+/* ---------------------------------------------------------------------------
+ * Contact-hardening shadows (ld_contact_draw, rsx_live_draw.c)
+ * -----------------------------------------------------------------------*/
+
+/* The lights the game's stencil shadows are cast from: c467 at the draws of its
+ * shadow volumes. Their program works out to_light = c467.xyz - place * c467.w
+ * in the world it shows with c256-c259, and draws the volumes out to c466.x.
+ * One direction a scene, the same for everybody, wherever it was looked at; a
+ * few are kept in case. The shadow quad uses them up. */
+#define LD_RT_SHADOW_LIGHTS 4u
+static struct {
+    u32 frame;                        /* g_ld_frames of the ones below */
+    u32 count;
+    float light[LD_RT_SHADOW_LIGHTS][4];
+    u32 rows[LD_RT_SHADOW_LIGHTS][4][4];          /* what its world is shown with */
+    int hasRows[LD_RT_SHADOW_LIGHTS];
+    float reach;                      /* the furthest a volume goes */
+    /* For the [shadow] contact log lines. */
+    u32 dropped;                      /* more lights than there is room for */
+    u32 moved;                        /* in another world than the rays' camera's: moved into it */
+    float last[4];                    /* the first light of the last quad, in the rays' world */
+    float lastReach;
+    u32 lastCount;
+    u32 keptPeople;                   /* pieces of people among what is kept */
+} g_ld_rt_shadow_lights;
+
+/* INCR, DECR, INCR_WRAP, DECR_WRAP: what a shadow volume does to the stencil. */
+static int ld_rt_stencil_counts(u32 operation)
+{
+    return operation == 0x1E02u || operation == 0x1E03u || operation == 0x8507u || operation == 0x8508u;
+}
+
+static int ld_rt_same_light(const float one[4], const float other[4])
+{
+    for (u32 index = 0; index < 4; index++)
+    {
+        if (!(fabsf(one[index] - other[index]) <= 1.0e-3f * (1.0f + fabsf(one[index]))))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Before every draw, ld_repeat_draw's as well: one of the game's shadow volumes
+ * (two-sided stencil that counts, no colour, depth tested and not written) keeps
+ * the light it is cast from. Only for contact-hardening. */
+static void ld_rt_note_shadow_volume(void)
+{
+    if (!ld_rt_on() || InterlockedCompareExchange(&g_ld_shadow_softness, 0, 0) != 3 ||
+        !(rsx_dsp_reg(&g.rsx, M_STENCIL_TEST_ENABLE) & 1u) || !(rsx_dsp_reg(&g.rsx, M_TWO_SIDED_STENCIL) & 1u) ||
+        rsx_dsp_reg(&g.rsx, M_COLOR_MASK) != 0u || (rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u) ||
+        !(rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u))
+    {
+        return;
+    }
+    if (!ld_rt_stencil_counts(rsx_dsp_reg(&g.rsx, M_STENCIL_OP_ZPASS)) &&
+        !ld_rt_stencil_counts(rsx_dsp_reg(&g.rsx, M_STENCIL_OP_ZFAIL)) &&
+        !ld_rt_stencil_counts(rsx_dsp_reg(&g.rsx, M_BACK_STENCIL_OP_ZPASS)) &&
+        !ld_rt_stencil_counts(rsx_dsp_reg(&g.rsx, M_BACK_STENCIL_OP_ZFAIL)))
+    {
+        return;
+    }
+    float light[4];
+    float extrusion[4];
+    memcpy(light, g.rsx.constants[467], sizeof(light));
+    memcpy(extrusion, g.rsx.constants[466], sizeof(extrusion));
+    for (u32 index = 0; index < 4; index++)
+    {
+        if (!(fabsf(light[index]) < 1.0e30f))
+        {
+            return;
+        }
+    }
+    if (light[0] == 0.0f && light[1] == 0.0f && light[2] == 0.0f)
+    {
+        return;
+    }
+    if (g_ld_rt_shadow_lights.frame != g_ld_frames)
+    {
+        g_ld_rt_shadow_lights.frame = g_ld_frames;
+        g_ld_rt_shadow_lights.count = 0;
+        g_ld_rt_shadow_lights.reach = 0.0f;
+    }
+    if (fabsf(extrusion[0]) < 1.0e30f && extrusion[0] > g_ld_rt_shadow_lights.reach)
+    {
+        g_ld_rt_shadow_lights.reach = extrusion[0];
+    }
+    int skinned = 0;
+    const u32(*rows)[4] = ld_rt_rows(&skinned);
+    for (u32 index = 0; index < g_ld_rt_shadow_lights.count; index++)
+    {
+        if (g_ld_rt_shadow_lights.hasRows[index] == (rows != NULL) &&
+            (!rows || ld_rt_same_camera((const u32(*)[4])g_ld_rt_shadow_lights.rows[index], rows)) &&
+            ld_rt_same_light(g_ld_rt_shadow_lights.light[index], light))
+        {
+            return;
+        }
+    }
+    if (g_ld_rt_shadow_lights.count == LD_RT_SHADOW_LIGHTS)
+    {
+        g_ld_rt_shadow_lights.dropped++;
+        return;
+    }
+    const u32 index = g_ld_rt_shadow_lights.count++;
+    memcpy(g_ld_rt_shadow_lights.light[index], light, sizeof(light));
+    g_ld_rt_shadow_lights.hasRows[index] = rows != NULL;
+    if (rows)
+    {
+        memcpy(g_ld_rt_shadow_lights.rows[index], rows, sizeof(g_ld_rt_shadow_lights.rows[index]));
+    }
+}
+
+/* The lights kept since the last shadow quad of this frame, in the rays' world,
+ * and how far their volumes reach; the list is empty after it. */
+static u32 ld_rt_take_shadow_lights(float lights[LD_RT_SHADOW_LIGHTS][4], float* reach)
+{
+    ld_rt_state* rt = &g_ld_rt;
+    const u32 count = g_ld_rt_shadow_lights.frame == g_ld_frames ? g_ld_rt_shadow_lights.count : 0u;
+    *reach = g_ld_rt_shadow_lights.reach;
+    g_ld_rt_shadow_lights.count = 0;
+    g_ld_rt_shadow_lights.reach = 0.0f;
+    const int camera = count && ld_rt_camera();
+    for (u32 index = 0; index < count; index++)
+    {
+        const float* light = g_ld_rt_shadow_lights.light[index];
+        memcpy(lights[index], light, sizeof(lights[index]));
+        if (camera && g_ld_rt_shadow_lights.hasRows[index] &&
+            !ld_rt_same_camera((const u32(*)[4])g_ld_rt_shadow_lights.rows[index],
+                               (const u32(*)[4])rt->cameras[rt->cameraNow]))
+        {
+            /* A place moves with all of the placement, a direction (w = 0) only turns. */
+            float placement[3][4];
+            ld_rt_placement((const u32(*)[4])g_ld_rt_shadow_lights.rows[index], placement);
+            for (u32 row = 0; row < 3; row++)
+            {
+                lights[index][row] = placement[row][0] * light[0] + placement[row][1] * light[1] +
+                                     placement[row][2] * light[2] + placement[row][3] * light[3];
+            }
+            g_ld_rt_shadow_lights.moved++;
+        }
+    }
+    if (count)
+    {
+        memcpy(g_ld_rt_shadow_lights.last, lights[0], sizeof(g_ld_rt_shadow_lights.last));
+        g_ld_rt_shadow_lights.lastReach = *reach;
+        g_ld_rt_shadow_lights.lastCount = count;
+    }
+    return count;
+}
+
+/* What the passes of contact-hardening read of the scene the rays know. */
+typedef struct {
+    float depthOffset;                /* rsx_rtgi_frame.depthToDistance[0] of its run */
+    u32 depthSlot;                    /* the depth snapshot's SRV; PIXEL_SHADER_RESOURCE */
+    u32 responseSlot;                 /* the response's SRV; RENDER_TARGET */
+    ID3D12Resource* depth;
+    ID3D12Resource* response;
+} ld_rt_contact_scene;
+
+/* Whether rays can tell how far away what casts the shadows drawn into
+ * `surface` (width x height, depth buffer `depthSlot`) is: 0 yes, and what
+ * there is to read; 1 the structure is not of that scene, or there is none; 2
+ * the picture is not the one the rays know; 3 its depth cannot be read. */
+static u32 ld_rt_contact_ready(u32 depthSlot, const surface_t* surface, u32 width, u32 height, ld_rt_contact_scene* scene)
+{
+    const ld_rt_state* rt = &g_ld_rt;
+    if (!depthSlot || !ld_rt_stands(depthSlot))
+    {
+        return 1;
+    }
+    const ld_rt_images* images = &rt->images[rt->images_at];
+    if (!rt->surface || &g.surfaces[rt->surface - 1u] != surface || images->width != width || images->height != height ||
+        !images->response)
+    {
+        return 2;
+    }
+    const zdepth_t* depth = &g.zdepths[depthSlot - 1u];
+    if (!depth->snapshot || !depth->snapshot_valid || depth->snapshot_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+    {
+        return 3;
+    }
+    scene->depthOffset = rt->depthToDistance[0];
+    scene->depthSlot = SRV_ZDEPTH_BASE + depthSlot - 1u;
+    scene->responseSlot = SRV_RT_RESPONSE + rt->images_at;
+    scene->depth = depth->snapshot;
+    scene->response = images->response;
+    return 0;
+}
+
+/* The rays of contact-hardening into `blockers` (rsx_rtgi_contact_shadows), for
+ * the scene ld_rt_contact_ready said yes to: `marks`, its depth and its response
+ * readable by compute shaders, `blockers` in UNORDERED_ACCESS. Changes the
+ * list's descriptor heaps and compute state. 1: they are sent. */
+static int ld_rt_contact(float lights[LD_RT_SHADOW_LIGHTS][4], u32 count, float reach, ID3D12Resource* marks,
+                         ID3D12Resource* blockers)
+{
+    const ld_rt_state* rt = &g_ld_rt;
+    const ld_rt_images* images = &rt->images[rt->images_at];
+    rsx_rtgi_contact contact;
+    memset(&contact, 0, sizeof(contact));
+    contact.list = g.list;
+    contact.width = images->width;
+    contact.height = images->height;
+    contact.lightCount = count < LD_RT_SHADOW_LIGHTS ? count : LD_RT_SHADOW_LIGHTS;
+    memcpy(contact.lights, lights, contact.lightCount * sizeof(lights[0]));
+    contact.reach = reach > 0.0f && reach < 200.0f ? reach : 200.0f;  /* as rsx_rtgi_frame.sunReach at most */
+    contact.discRadius = 0.03f;       /* as rsx_rtgi_frame.sunWidth */
+    contact.rayStart = 0.05f;
+    /* People move, so they are not kept; but if one is, the rays go through what is kept as well. */
+    u32 keptPeople = 0;
+    for (u32 index = 0; index < rt->keptCount; index++)
+    {
+        keptPeople += (rt->kept[index].flags & RSX_RTGI_PEOPLE) != 0u;
+    }
+    g_ld_rt_shadow_lights.keptPeople = keptPeople;
+    contact.instances = RSX_RTGI_MOVING_INSTANCE | (keptPeople ? RSX_RTGI_KEPT_INSTANCE : 0u);
+    contact.depth = g.zdepths[rt->depthSlot - 1u].snapshot;
+    contact.marks = marks;
+    contact.response = images->response;
+    contact.blockers = blockers;
+    return contact.lightCount && rsx_rtgi_contact_shadows(&contact);
 }
 
 /* The viewport transform of the scene's draws, with the jitter. */

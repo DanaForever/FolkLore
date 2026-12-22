@@ -186,7 +186,11 @@ void rsx_live_draw_set_texture_lod_bias(int hundredths);
 void rsx_live_draw_set_hud_layout(int mode);
 void rsx_live_draw_set_hud_edge(int percent);
 /* Soft shadows: 0 the game's stencil shadow edges, 1 soft, 2 softer (the
- * shadow quad's stencil test made into a mask and blurred; live). */
+ * shadow quad's stencil test made into a mask and blurred; live), 3
+ * contact-hardening (the edge as wide as rays to the shadow light say: sharp
+ * where a character touches the ground, wider further away; softer where the
+ * ray traced light or ray traced ambient occlusion has no structure of the
+ * scene, as without either of them). */
 void rsx_live_draw_set_shadow_softness(int level);
 /* Soft-edged cut-outs: grass, leaves and fences (alpha-tested, nothing
  * blended) with their edges anti-aliased by coverage instead of cut per

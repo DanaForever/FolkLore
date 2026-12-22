@@ -2754,6 +2754,64 @@ What 0006 fixes in ps3recomp to make that run:
     and frame generation on and off; the debug layer with GPU-based validation;
     opened and closed 18 times with 40 saves: no errors, no more memory.
     libs/system/tests/test_savedata_list.c tests the runtime's part.
+155. The launcher at 150 % and 200 % display scaling (launcher_main.cpp). Its
+    fonts are made for the display's scale and its style is scaled by it, but
+    the pages sized their drop-down lists, sliders, key buttons and save cards
+    by ImGui's io.FontGlobalScale, which stays 1. At 200 % they were half their
+    size beside the text: drop-downs cut their choices short, key names did not
+    fit their buttons, and the folder rows' Browse... was cut to "Browse.".
+    uiScale, the system's DPI / 96, is now set at the start, and those sizes,
+    the room kept for Browse..., the save cards' outlines and the window's
+    smallest size (900 x 600 at 100 %, never more than its screen's work area)
+    are multiplied by it. At 100 % nothing changes.
+    Checked: every page at 100 %, 150 % and 200 %, at its top and at its end,
+    before and after; at 100 % the picture is the same, pixel for pixel.
+156. Contact-hardening shadows (patches/0127; ld_soft_shadow_draw and
+    ld_contact_draw in rsx_live_draw.c, ld_rt_note_shadow_volume and
+    ld_rt_take_shadow_lights in rsx_live_draw_rt.h, rsx_rtgi_contact.hlsl).
+    shadows = contact, "Contact-hardening (RTX cards)" in the F1 menu and the
+    launcher, at once. People's own stencil shadows (entries 24-29, 86) keep
+    their shapes and the game's colour; their edge is sharp where a person
+    touches the ground and the wider the further away what casts it is, by the
+    traced sun's rule (entry 148, a disc of 0.03 rad): sigma = 0.015 x the
+    distance to the person along the light.
+    The light is the volumes' own: c467 at their draws (a stencil that counts
+    on both sides, no colour, no depth written), one direction (w = 0) for
+    every person of a scene, pointing to the light: Doolin's street (90, 300,
+    100), a house (-28, 153, -39.7), Warcadia (200, 350, 200), the Faery Realm
+    (-135, 211, -154). c466.x = 2000 is how far the volumes reach. It is
+    noted at the top of sink_end_impl (repeated draws too) and used up by each
+    shadow quad.
+    At the quad, after the hard mask: from every 4 x 4 block of shadowed pixels
+    one ray toward the light through the traced light's structure, meeting only
+    people (RSX_RTGI_PEOPLE, in the moving instance, mask 0x02). Where it meets
+    nobody but a person's own pixels are within 3 units, that distance counts:
+    around the feet the volumes' low shapes are wider than the people. The
+    widths spread over the shadow at a quarter of the size, then the hard mask
+    is blurred across and down by them, over the same surface only (people and
+    sky left out), and laid over the scene with the game's colour. People's
+    pixels (the response's kind, entry 148) keep their own value.
+    It uses the structure where the frame has one: Ray traced light (gi or
+    gi_shadows), or ray traced ambient occlusion, which builds it in rooms with
+    light maps too. It never starts ray tracing by itself; without it, on comic
+    pages and in frames without the structure it draws as Softer. Where the sun
+    is traced (gi_shadows outdoors) the game's shadows are not drawn at all, as
+    before.
+    Measured in the Faery Realm at 3840 x 2160 (Ellen standing, the light low):
+    the edge's sigma 1.0 screen pixel at the feet, 1.4-1.5 in the middle, 1.9
+    at the head's end (Softer: 2 everywhere); the card 0.2-0.3 ms longer a
+    frame without DLSS (8.0-8.3 -> 8.3-8.4 ms), and the same within its noise
+    with DLSS Quality at render scale 2 (4.9-5.1 ms either way). In the
+    user's own settings (DLSS Quality, Ray Reconstruction, frame generation,
+    Reflex 2, HDR, gi_shadows, ray traced ambient occlusion): in a Doolin house
+    it drew in 251-300 of 300 frames (the others had no structure yet and drew
+    as Softer); outdoors the traced sun took the shadows (290-298 of 300). The
+    debug layer had the same three kinds of warning as the build before it (679,
+    695, 820) and no errors; ray traced light, its occlusion and Ray
+    Reconstruction looked the same as before it (mean difference 0.5 of 255).
+    LD_CONTACT_VIEW=1 shows the widths (red, as a share of LD_CONTACT_MOST = 8
+    screen pixels), near a shadow (green), distance known (blue) and people
+    (magenta); LD_CONTACT_LEAST (0.25 screen pixels) is the narrowest edge.
 
 `run.ps1 -Libsre` runs on Sony's libsre instead, for comparison (entry 62). Locally (stand-in
 data), HLE crashes in `sgx-audio-thr` within 25 s; the real libsre runs on to

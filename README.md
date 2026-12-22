@@ -126,7 +126,8 @@ be turned back to the original.
   ledges, around characters' feet — the port's own, Intel's finer XeGTAO, or
   by rays through the scene on cards with ray tracing.
 - **Soft shadows**: the characters' shadows with soft edges instead of hard,
-  stair-stepped ones.
+  stair-stepped ones; on RTX cards also *Contact-hardening*, sharp where a
+  character touches the ground and softer the farther the shadow falls.
 - **Soft-edged foliage**: grass, leaves and fences with smooth edges instead
   of ones cut pixel by pixel, which crawl and shimmer as the camera moves.
 - **Full-resolution reflections**: the water reflections, which the game
@@ -574,9 +575,13 @@ saved to `folklore_settings.ini`.
   - *Bloom*: *Smooth* (the default: steady glow, without the flicker and
     shimmer of the original's low-resolution sampling) or *Original*. Next
     start.
-  - *Shadows*: *Soft* (the default), *Softer* or *Original* — the
-    characters' shadows with soft edges instead of hard, stair-stepped
-    ones. Applies at once.
+  - *Shadows*: *Soft* (the default), *Softer*, *Contact-hardening (RTX
+    cards)* or *Original* — the characters' shadows with soft edges instead
+    of hard, stair-stepped ones. *Contact-hardening* finds by rays how far
+    each shadow is from the one casting it: sharp at the feet, softer further
+    away, as the ray traced sun's. It needs *Ray traced light* or *Ray traced*
+    ambient occlusion (in rooms whose light is painted on, the latter);
+    otherwise it looks like *Softer*. Applies at once.
   - *Ambient occlusion*: *Subtle* (the default), *Strong*, *XeGTAO*, *Ray
     traced* or *Off* — soft shading where surfaces meet (corners, under
     ledges, where characters stand), worked out from the depth buffer, except

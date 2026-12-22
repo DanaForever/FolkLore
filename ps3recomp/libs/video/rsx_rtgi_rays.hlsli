@@ -9,6 +9,7 @@
 #define BLENDED 4u
 #define REVERSED 8u
 #define LEAVES 16u
+#define PEOPLE 32u
 /* People have a light of their own that comes from somewhere else than the
  * sun: their own body does not stand in its way, only what is this far from it. */
 #define ITSELF 12.0

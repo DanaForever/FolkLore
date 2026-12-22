@@ -288,7 +288,10 @@ extern volatile unsigned long long g_yz_auto_start_tick;
 #define SRV_RT_NOISE      (SRV_RT_OWN + 9)
 #define SRV_RT_CALM       (SRV_RT_OWN + 11)
 #define UAV_RT_CALM       (SRV_RT_OWN + 13)
-#define SRV_CPU_HEAP_TOTAL (SRV_RT_OWN + 15)
+/* Contact-hardening shadows (ld_contact_draw): the widths the rays found, and their spread. */
+#define SRV_CONTACT_BLOCKERS (SRV_RT_OWN + 15)
+#define SRV_CONTACT_SPREAD (SRV_RT_OWN + 16)
+#define SRV_CPU_HEAP_TOTAL (SRV_RT_OWN + 17)
 /* RTVs after the back buffers' and the surfaces': SMAA's three, the shadow
  * masks' two, HDR's two, DLSS's one, frame generation's one and its finished
  * frames' six. */
@@ -299,7 +302,9 @@ extern volatile unsigned long long g_yz_auto_start_tick;
  * beside the scene for each of the two sizes that may have. */
 #define RTV_RT_CELLS      (RTV_FG_SLOTS + 6)
 #define RTV_RT_SCENE      (RTV_RT_CELLS + 3)
-#define RTV_HEAP_TOTAL    (RTV_RT_SCENE + 6)
+/* Contact-hardening shadows: its two textures a quarter as large as the scene. */
+#define RTV_CONTACT_BASE  (RTV_RT_SCENE + 6)
+#define RTV_HEAP_TOTAL    (RTV_CONTACT_BASE + 2)
 #define SRV_TABLE_SIZE   16
 /* Both banks together; each frame gets SRV_BANK_TABLES. */
 #define SRV_RING_TABLES  8192
@@ -665,6 +670,13 @@ typedef struct {
     ID3D12PipelineState*       shadow_pso_composite[2]; /* R8G8B8A8 and R16G16B16A16F targets */
     ID3D12Resource*            shadow_masks[2];
     u32                        shadow_w, shadow_h;
+    /* Contact-hardening shadows (ld_contact_draw). */
+    int                        contact_state;    /* 0 not tried, 1 ready, -1 unavailable */
+    ID3D12PipelineState*       contact_pso_spread[2]; /* across (R32G32B32A32F), down (R16G16B16A16F) */
+    ID3D12PipelineState*       contact_pso_across;
+    ID3D12PipelineState*       contact_pso_down[2];   /* R8G8B8A8 and R16G16B16A16F targets */
+    ID3D12Resource*            contact_quarter[2];    /* the widths (the rays', then the spread's), the spread across */
+    u32                        contact_w, contact_h;
     rsx_live_guest_ptr_fn      guest_ptr;
     void*                      guest_user;
 
@@ -718,7 +730,8 @@ static volatile LONG g_ld_float_targets_fixed = -1;
 #define LD_HDR_STAGE_UI    3u    /* the scene as it was, the UI drawn over it: without HDR, for frame generation */
 static volatile LONG g_ld_hud_layout = 1;        /* ultrawide HUD: 0 stretched, 1 centred 16:9, 2 edges */
 static volatile LONG g_ld_hud_edge = 100;        /* edges: how far out, 0 (centred) - 100 (screen edge) % */
-static volatile LONG g_ld_shadow_softness = 0;   /* stencil shadow edges: 0 the game's, 1 soft, 2 softer */
+static volatile LONG g_ld_shadow_softness = 0;   /* stencil shadow edges: 0 the game's, 1 soft, 2 softer, 3 contact
+                                                  * (edges by rays; softer where there are none) */
 static volatile LONG g_ld_repeat_draws = 1;      /* the repeat-draw fast path (ld_repeat_draw) */
 static volatile LONG g_ld_soft_cutouts = 1;      /* cut-outs with soft edges (render_state_t.alpha_coverage) */
 static volatile LONG g_ld_full_res_effects = 1;  /* reduced-size 3D passes at the render scale (surface_t.raised) */
@@ -3270,7 +3283,7 @@ void rsx_live_draw_set_repeat_draws(int enabled)
 
 void rsx_live_draw_set_shadow_softness(int level)
 {
-    InterlockedExchange(&g_ld_shadow_softness, (level == 1 || level == 2) ? level : 0);
+    InterlockedExchange(&g_ld_shadow_softness, (level >= 1 && level <= 3) ? level : 0);
 }
 
 void rsx_live_draw_set_soft_cutouts(int enabled)
@@ -9490,7 +9503,7 @@ static void dc_borrow(const rsx_geom_entry* entry)
 }
 
 static const float* dc_vertex_attr_canonical(u32 vertex, u32 attr, float fallback[4]);
-static int ld_soft_shadow_draw(const surface_t* surface, D3D12_CPU_DESCRIPTOR_HANDLE renderTarget,
+static int ld_soft_shadow_draw(const surface_t* surface, u32 depthSlot, D3D12_CPU_DESCRIPTOR_HANDLE renderTarget,
                                D3D12_CPU_DESCRIPTOR_HANDLE depthStencil, const D3D12_VIEWPORT* viewport,
                                const D3D12_RECT* scissor, float guestWidth, float guestHeight,
                                const float viewportTransform[8]);
@@ -13195,6 +13208,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             }
         }
     }
+    ld_rt_note_shadow_volume();          /* before the repeat path: the volumes may be drawn again */
     const u32 prim = g.rsx.current_primitive;
     if (ld_repeat_draw(prim))
     {
@@ -14277,7 +14291,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     }
     int softShadowDrawn = 0;
     if (have_dsv && current_zslot &&
-        ld_soft_shadow_draw(drawSurface, rtv, dsv, &dvp, &sc, Wv, Hv, xf)) {
+        ld_soft_shadow_draw(drawSurface, current_zslot, rtv, dsv, &dvp, &sc, Wv, Hv, xf)) {
         /* Drawn by the soft shadow passes instead. */
         softShadowDrawn = 1;
         g_ld_frame_soft_shadows++;
@@ -15598,6 +15612,9 @@ static u32 ld_smaa_run(u32 sourceSlot, u32 sourceWidth, u32 sourceHeight)
  * Only that exact draw is taken (stencil GREATER 0x80, masks 0xFF, blend
  * SRC_ALPHA / ONE_MINUS_SRC_ALPHA, no depth test, covering the whole target,
  * one constant vertex colour); anything else draws as it always did.
+ * Contact-hardening (3) blurs the same mask by how far away the character
+ * casting the shadow is, where rays can tell (ld_contact_draw); elsewhere it
+ * is softer.
  * -----------------------------------------------------------------------*/
 #define RTV_SHADOW_BASE (RTV_SMAA_BASE + 3)
 
@@ -15694,12 +15711,13 @@ static ID3D12PipelineState* ld_shadow_pipeline(ID3DBlob* vertexShader, ID3DBlob*
     return state;
 }
 
-/* Root signature: b0 = 8 root constants, t0 = one-SRV table. */
+/* Root signature: b0 = 8 root constants, t0-t4 = one table (contact-hardening reads five; the others t0). */
+#define LD_SHADOW_SOURCES 5u
 static int ld_shadow_make_pipelines(void)
 {
     D3D12_DESCRIPTOR_RANGE maskRange = {0};
     maskRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    maskRange.NumDescriptors = 1;
+    maskRange.NumDescriptors = LD_SHADOW_SOURCES;
     D3D12_ROOT_PARAMETER parameters[2] = {0};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     parameters[0].Constants.ShaderRegister = 0;
@@ -15805,15 +15823,15 @@ static void ld_shadow_transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES
     g.list->lpVtbl->ResourceBarrier(g.list, 1, &barrier);
 }
 
-/* One full-screen triangle with `pipeline`, reading SRV `sourceSlot`. */
-static int ld_shadow_pass(ID3D12PipelineState* pipeline, u32 sourceSlot, const float constants[8])
+/* One full-screen triangle with `pipeline`, reading SRVs `sources` as t0-t4. */
+static int ld_shadow_pass_reading(ID3D12PipelineState* pipeline, const u32 sources[LD_SHADOW_SOURCES],
+                                  const float constants[8])
 {
     u32 slots[SRV_TABLE_SIZE];
     for (u32 slotIndex = 0; slotIndex < SRV_TABLE_SIZE; slotIndex++)
     {
-        slots[slotIndex] = SRV_WHITE;
+        slots[slotIndex] = slotIndex < LD_SHADOW_SOURCES ? sources[slotIndex] : SRV_WHITE;
     }
-    slots[0] = sourceSlot;
     if (g.srv_ring_used >= ld_srv_end())
     {
         return 0;
@@ -15834,14 +15852,433 @@ static int ld_shadow_pass(ID3D12PipelineState* pipeline, u32 sourceSlot, const f
     return 1;
 }
 
+/* One full-screen triangle with `pipeline`, reading SRV `sourceSlot`. */
+static int ld_shadow_pass(ID3D12PipelineState* pipeline, u32 sourceSlot, const float constants[8])
+{
+    const u32 sources[LD_SHADOW_SOURCES] = {sourceSlot, SRV_WHITE, SRV_WHITE, SRV_WHITE, SRV_WHITE};
+    return ld_shadow_pass_reading(pipeline, sources, constants);
+}
+
+/* ---------------------------------------------------------------------------
+ * Contact-hardening shadows (level 3). The game's shadow and its colour stay,
+ * and so does its hard mask; only how wide the edge is changes: sharp where a
+ * character touches the ground, wider the further its shadow falls, as the
+ * traced sun's (a disc of 0.03 rad: sigma = 0.015 x the distance to the
+ * caster). After the mask:
+ *   1. rays (rsx_rtgi_contact.hlsl, through the ray traced light's structure)
+ *      from one shadowed pixel in each block of 4 x 4 toward the game's shadow
+ *      light (c467 at its volumes, ld_rt_note_shadow_volume), meeting only
+ *      people: the width there, across and down by what a pixel covers;
+ *   2. two spreads a quarter as large: every block's width reaches as far as
+ *      its own edge would, so the lit side of an edge gets it as well; blocks
+ *      whose ray met nobody count as near a shadow, but not for the width,
+ *      and where no width reaches it is softer's;
+ *   3. the mask blurred across and then down over the scene by that width (1 to
+ *      LD_CONTACT_MOST = 8 screen pixels), over the same surface only: people
+ *      and the sky take nothing, and people keep the game's shadow as it is.
+ * Only where the structure is there already, of this picture (ray traced light,
+ * or ray traced ambient occlusion); everywhere else the quad is drawn as
+ * softer. LD_CONTACT_VIEW=1 shows the widths ([shadow] contact log lines).
+ * -----------------------------------------------------------------------*/
+/* Its pixel shaders, in two literals, as C asks no compiler to take longer ones (ld_contact_make_pipelines joins them). */
+static const char k_ld_contact_hlsl_head[] =
+    "cbuffer ContactConstants : register(b0)\n"
+    "{\n"
+    "    float4 colour;       /* the last pass: the game's shadow colour; the spreads: xy the 'softer' sigma across and down */\n"
+    "    float least;         /* the narrowest sigma along the pass, in host pixels */\n"
+    "    float most;          /* ... and the widest */\n"
+    "    float depthOffset;   /* rsx_rtgi_frame.depthToDistance[0]: distance = [1] / (depth - this) */\n"
+    "    float view;          /* LD_CONTACT_VIEW */\n"
+    "};\n"
+    "Texture2D<float> marks : register(t0);        /* the game's shadow, hard: 1 where it falls */\n"
+    "Texture2D<float4> widths : register(t1);      /* a quarter as large: what the rays found, then the spreads */\n"
+    "Texture2D<float> depth : register(t2);        /* the scene's */\n"
+    "Texture2D<float> acrossDone : register(t3);   /* the blur across */\n"
+    "Texture2D<float4> response : register(t4);    /* a x 3: what kind of thing a pixel is, 2 people */\n"
+    "/* A quarter as large: every block of the shadow reaches out as far as its own edge\n"
+    " * would, and what reaches a place counts by how much shadow sends it and how near. */\n"
+    "float4 spreadSum(int2 here, int2 axis, bool first)\n"
+    "{\n"
+    "    uint width, height;\n"
+    "    widths.GetDimensions(width, height);\n"
+    "    const int2 last = int2(width, height) - 1;\n"
+    "    const int reach = (int)ceil(0.75 * most);\n"
+    "    float4 sum = 0.0;\n"
+    "    [loop] for (int k = -reach; k <= reach; k++)\n"
+    "    {\n"
+    "        const int2 at = here + axis * k;\n"
+    "        if (any(at < 0) || any(at > last))\n"
+    "        {\n"
+    "            continue;\n"
+    "        }\n"
+    "        const float4 block = widths.Load(int3(at, 0));\n"
+    "        const float apart = 4.0 * (float)k;\n"
+    "        if (first)\n"
+    "        {\n"
+    "            const bool known = block.x > 0.0;\n"
+    "            const float s = clamp(known ? block.x : colour.x, least, most);\n"
+    "            const float weight = block.z * exp(-apart * apart / (2.0 * s * s)) / s;\n"
+    "            sum += weight * float4(known ? block.xy : float2(0.0, 0.0), known ? 1.0 : 0.0, 1.0);\n"
+    "        }\n"
+    "        else\n"
+    "        {\n"
+    "            const float s = clamp(block.z > 0.0 ? block.y / block.z : colour.y, least, most);\n"
+    "            sum += block * (exp(-apart * apart / (2.0 * s * s)) / s);\n"
+    "        }\n"
+    "    }\n"
+    "    return sum;\n"
+    "}\n"
+    "float4 contactSpreadAcrossPs(float4 position : SV_Position) : SV_Target\n"
+    "{\n"
+    "    return spreadSum(int2(position.xy), int2(1, 0), true);\n"
+    "}\n"
+    "/* Sigma across and down, near a shadow, known by rays. Where the rays met nobody\n"
+    " * nearby, the width is 'softer''s. */\n"
+    "float4 contactSpreadDownPs(float4 position : SV_Position) : SV_Target\n"
+    "{\n"
+    "    const float4 sum = spreadSum(int2(position.xy), int2(0, 1), false);\n"
+    "    const bool known = sum.z > 0.02 * sum.w && sum.z > 0.0;\n"
+    "    return float4(known ? sum.xy / sum.z : colour.xy, sum.w > 0.0 ? 1.0 : 0.0, known ? 1.0 : 0.0);\n"
+    "}\n"
+    "bool person(int2 at)\n"
+    "{\n"
+    "    return round(response.Load(int3(at, 0)).a * 3.0) == 2.0;\n"
+    "}\n"
+    "float hard(int2 at)\n"
+    "{\n"
+    "    return marks.Load(int3(at, 0)) > 0.75 ? 1.0 : 0.0;\n"
+    "}\n"
+    "/* The spreads' result at a pixel, between the four blocks around it. */\n"
+    "float4 widthAt(int2 here)\n"
+    "{\n"
+    "    uint width, height;\n"
+    "    widths.GetDimensions(width, height);\n"
+    "    const int2 last = int2(width, height) - 1;\n"
+    "    const float2 at = (float2(here) + 0.5) / 4.0 - 0.5;\n"
+    "    const int2 first = (int2)floor(at);\n"
+    "    const float2 part = at - (float2)first;\n"
+    "    const float4 above = lerp(widths.Load(int3(clamp(first, int2(0, 0), last), 0)),\n"
+    "                              widths.Load(int3(clamp(first + int2(1, 0), int2(0, 0), last), 0)), part.x);\n"
+    "    const float4 below = lerp(widths.Load(int3(clamp(first + int2(0, 1), int2(0, 0), last), 0)),\n"
+    "                              widths.Load(int3(clamp(first + int2(1, 1), int2(0, 0), last), 0)), part.x);\n"
+    "    return lerp(above, below, part.y);\n"
+    "}\n";
+static const char k_ld_contact_hlsl_tail[] =
+    "/* The game's shadow blurred along `axis` by a Gaussian of the width there, over\n"
+    " * what lies on the same surface only: neither people nor the sky take it. */\n"
+    "float blurred(int2 here, int2 axis, bool down, float4 widthHere)\n"
+    "{\n"
+    "    uint width, height;\n"
+    "    marks.GetDimensions(width, height);\n"
+    "    const int2 last = int2(width, height) - 1;\n"
+    "    const float own = down ? acrossDone.Load(int3(here, 0)) : hard(here);\n"
+    "    const float centre = depth.Load(int3(here, 0));\n"
+    "    if (widthHere.z <= 0.0 || centre >= 1.0)\n"
+    "    {\n"
+    "        return own;\n"
+    "    }\n"
+    "    const float sigma = clamp(down ? widthHere.y : widthHere.x, least, most);\n"
+    "    /* Depth is straight across a flat surface: from the neighbour nearer in depth. */\n"
+    "    const float before = depth.Load(int3(clamp(here - axis, int2(0, 0), last), 0));\n"
+    "    const float after = depth.Load(int3(clamp(here + axis, int2(0, 0), last), 0));\n"
+    "    const float slope = abs(after - centre) < abs(centre - before) ? after - centre : centre - before;\n"
+    "    const float tolerance = max(0.03 * abs(centre - depthOffset), 1.0e-7);     /* 3 % of the distance */\n"
+    "    const float spacing = max(1.0, 3.0 * sigma / 24.0);\n"
+    "    const int taps = (int)ceil(3.0 * sigma / spacing);\n"
+    "    float sum = 0.0;\n"
+    "    float weights = 0.0;\n"
+    "    [loop] for (int k = -taps; k <= taps; k++)\n"
+    "    {\n"
+    "        const int2 at = here + axis * (int)round((float)k * spacing);\n"
+    "        if (any(at < 0) || any(at > last))\n"
+    "        {\n"
+    "            continue;\n"
+    "        }\n"
+    "        const float z = depth.Load(int3(at, 0));\n"
+    "        if (z >= 1.0 || person(at))\n"
+    "        {\n"
+    "            continue;\n"
+    "        }\n"
+    "        const float off = (float)dot(at - here, axis);\n"
+    "        const float weight = exp(-off * off / (2.0 * sigma * sigma)) *\n"
+    "                             saturate(1.0 - abs(z - (centre + slope * off)) / tolerance);\n"
+    "        sum += weight * (down ? acrossDone.Load(int3(at, 0)) : hard(at));\n"
+    "        weights += weight;\n"
+    "    }\n"
+    "    return weights > 0.0 ? sum / weights : own;\n"
+    "}\n"
+    "float4 contactAcrossPs(float4 position : SV_Position) : SV_Target\n"
+    "{\n"
+    "    const int2 here = int2(position.xy);\n"
+    "    return float4(person(here) ? hard(here) : blurred(here, int2(1, 0), false, widthAt(here)), 0.0, 0.0, 0.0);\n"
+    "}\n"
+    "/* People keep the game's own shadow on them, as it is. LD_CONTACT_VIEW: red the\n"
+    " * width down / the widest, green near a shadow, blue known by rays; people magenta. */\n"
+    "float4 contactDownPs(float4 position : SV_Position) : SV_Target\n"
+    "{\n"
+    "    const int2 here = int2(position.xy);\n"
+    "    const bool someone = person(here);\n"
+    "    const float4 widthHere = widthAt(here);\n"
+    "    if (view > 0.5)\n"
+    "    {\n"
+    "        return someone ? float4(1.0, 0.0, 1.0, 0.5) : float4(saturate(widthHere.y / most), widthHere.z, widthHere.w, 0.8);\n"
+    "    }\n"
+    "    const float coverage = someone ? hard(here) : blurred(here, int2(0, 1), true, widthHere);\n"
+    "    return float4(colour.rgb, colour.a * coverage);\n"
+    "}\n";
+
+/* Why contact-hardening drew as softer: for the [shadow] contact log lines. */
+static struct {
+    u32 logFrame;
+    u32 drawn, noStructure, noLights, otherSurface, refused, ringFull, traced, unavailable;
+} g_ld_contact_stats;
+
+static void ld_contact_log(void)
+{
+    if (g_ld_frames - g_ld_contact_stats.logFrame < 300u)
+    {
+        return;
+    }
+    g_ld_contact_stats.logFrame = g_ld_frames;
+    const float* light = g_ld_rt_shadow_lights.last;
+    fprintf(stderr,
+            "[shadow] contact: %u drawn, %u no structure, %u no lights, %u other surface, %u rays refused, %u ring full, "
+            "%u traced sun, %u unavailable; light %.3f %.3f %.3f %.3f (%u of them), reach %.0f, moved %u, dropped %u, "
+            "kept people %u\n",
+            g_ld_contact_stats.drawn, g_ld_contact_stats.noStructure, g_ld_contact_stats.noLights,
+            g_ld_contact_stats.otherSurface, g_ld_contact_stats.refused, g_ld_contact_stats.ringFull,
+            g_ld_contact_stats.traced, g_ld_contact_stats.unavailable, (double)light[0], (double)light[1],
+            (double)light[2], (double)light[3], g_ld_rt_shadow_lights.lastCount,
+            (double)g_ld_rt_shadow_lights.lastReach, g_ld_rt_shadow_lights.moved, g_ld_rt_shadow_lights.dropped,
+            g_ld_rt_shadow_lights.keptPeople);
+    g_ld_contact_stats.drawn = g_ld_contact_stats.noStructure = g_ld_contact_stats.noLights = 0;
+    g_ld_contact_stats.otherSurface = g_ld_contact_stats.refused = g_ld_contact_stats.ringFull = 0;
+    g_ld_contact_stats.traced = g_ld_contact_stats.unavailable = 0;
+    g_ld_rt_shadow_lights.moved = g_ld_rt_shadow_lights.dropped = 0;
+}
+
+static int ld_contact_make_pipelines(void)
+{
+    static const char* const entries[4] = {"contactSpreadAcrossPs", "contactSpreadDownPs", "contactAcrossPs",
+                                           "contactDownPs"};
+    char source[sizeof(k_ld_contact_hlsl_head) + sizeof(k_ld_contact_hlsl_tail) - 1u];
+    memcpy(source, k_ld_contact_hlsl_head, sizeof(k_ld_contact_hlsl_head) - 1u);
+    memcpy(source + sizeof(k_ld_contact_hlsl_head) - 1u, k_ld_contact_hlsl_tail, sizeof(k_ld_contact_hlsl_tail));
+    ID3DBlob* vertexShader = ld_smaa_compile(k_ld_shadow_hlsl, sizeof(k_ld_shadow_hlsl) - 1u, "shadowVs", "vs_5_0");
+    ID3DBlob* pixelShaders[4] = {NULL, NULL, NULL, NULL};
+    int compiled = vertexShader != NULL;
+    for (u32 shaderIndex = 0; shaderIndex < 4; shaderIndex++)
+    {
+        pixelShaders[shaderIndex] = ld_smaa_compile(source, sizeof(source) - 1u, entries[shaderIndex], "ps_5_0");
+        compiled &= pixelShaders[shaderIndex] != NULL;
+    }
+    int status = -1;
+    if (compiled)
+    {
+        g.contact_pso_spread[0] = ld_shadow_pipeline(vertexShader, pixelShaders[0], DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0);
+        g.contact_pso_spread[1] = ld_shadow_pipeline(vertexShader, pixelShaders[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 0);
+        g.contact_pso_across = ld_shadow_pipeline(vertexShader, pixelShaders[2], DXGI_FORMAT_R8_UNORM, 0, 0);
+        g.contact_pso_down[0] = ld_shadow_pipeline(vertexShader, pixelShaders[3], DXGI_FORMAT_R8G8B8A8_UNORM, 0, 1);
+        g.contact_pso_down[1] = ld_shadow_pipeline(vertexShader, pixelShaders[3], DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 1);
+        if (g.contact_pso_spread[0] && g.contact_pso_spread[1] && g.contact_pso_across && g.contact_pso_down[0] &&
+            g.contact_pso_down[1])
+        {
+            status = 0;
+        }
+    }
+    if (vertexShader)
+    {
+        vertexShader->lpVtbl->Release(vertexShader);
+    }
+    for (u32 shaderIndex = 0; shaderIndex < 4; shaderIndex++)
+    {
+        if (pixelShaders[shaderIndex])
+        {
+            pixelShaders[shaderIndex]->lpVtbl->Release(pixelShaders[shaderIndex]);
+        }
+    }
+    return status;
+}
+
+/* The two textures a quarter as large as the target (width x height), in
+ * PIXEL_SHADER_RESOURCE at rest: the widths, which the rays write and the
+ * spread down then holds, and the spread across, which needs more precision. */
+static int ld_contact_size(u32 width, u32 height)
+{
+    const u32 quarterWidth = (width + 3u) / 4u;
+    const u32 quarterHeight = (height + 3u) / 4u;
+    if (g.contact_quarter[0] && g.contact_quarter[1] && g.contact_w == quarterWidth && g.contact_h == quarterHeight)
+    {
+        return 0;
+    }
+    for (u32 textureIndex = 0; textureIndex < 2; textureIndex++)
+    {
+        retire_texture(g.contact_quarter[textureIndex]);
+        g.contact_quarter[textureIndex] = NULL;
+    }
+    g.contact_w = 0;
+    g.contact_h = 0;
+    static const DXGI_FORMAT formats[2] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+    static const u32 slots[2] = {SRV_CONTACT_BLOCKERS, SRV_CONTACT_SPREAD};
+    for (u32 textureIndex = 0; textureIndex < 2; textureIndex++)
+    {
+        const D3D12_RESOURCE_FLAGS flags = (D3D12_RESOURCE_FLAGS)(
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | (textureIndex == 0 ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : 0));
+        g.contact_quarter[textureIndex] =
+            ld_dlss_texture(quarterWidth, quarterHeight, formats[textureIndex], flags, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            textureIndex == 0 ? L"contact widths" : L"contact spread");
+        if (!g.contact_quarter[textureIndex])
+        {
+            return -1;
+        }
+        g.dev->lpVtbl->CreateRenderTargetView(g.dev, g.contact_quarter[textureIndex], NULL,
+                                              rtv_handle(RTV_CONTACT_BASE + textureIndex));
+        srv_write(slots[textureIndex], g.contact_quarter[textureIndex]);
+    }
+    g.contact_w = quarterWidth;
+    g.contact_h = quarterHeight;
+    fprintf(stderr, "[shadow] contact textures %ux%u\n", quarterWidth, quarterHeight);
+    return 0;
+}
+
+/* Whether the quad drawn into `surface` (width x height, depth buffer
+ * `depthSlot`) gets contact-hardening; if not, why not is counted. */
+static int ld_contact_wanted(u32 lightCount, u32 depthSlot, const surface_t* surface, u32 width, u32 height,
+                             ld_rt_contact_scene* scene)
+{
+    const u32 reason = ld_rt_contact_ready(depthSlot, surface, width, height, scene);
+    if (reason)
+    {
+        g_ld_contact_stats.noStructure += reason == 1u;
+        g_ld_contact_stats.otherSurface += reason == 2u;
+        g_ld_contact_stats.refused += reason == 3u;
+        return 0;
+    }
+    if (!lightCount)
+    {
+        g_ld_contact_stats.noLights++;
+        return 0;
+    }
+    if (g.contact_state == 0)
+    {
+        g.contact_state = ld_contact_make_pipelines() == 0 ? 1 : -1;
+        fprintf(stderr, g.contact_state == 1 ? "[shadow] contact-hardening ready\n"
+                                             : "[shadow] contact-hardening unavailable; softer\n");
+    }
+    if (g.contact_state != 1 || ld_contact_size(width, height) != 0)
+    {
+        g_ld_contact_stats.unavailable++;
+        return 0;
+    }
+    if (g.srv_ring_used + 4u >= ld_srv_end())
+    {
+        g_ld_contact_stats.ringFull++;          /* five tables with the mask's; softer needs four */
+        return 0;
+    }
+    return 1;
+}
+
+/* After the mask (1 where the game's shadow falls, in PIXEL_SHADER_RESOURCE):
+ * the rest of contact-hardening, ending in the shadow colour over the scene.
+ * 1: drawn, with the passes' results in `drawn`; 0: the rays could not be sent,
+ * nothing more was drawn and every state is as it was. */
+static int ld_contact_draw(const ld_rt_contact_scene* scene, float lights[LD_RT_SHADOW_LIGHTS][4], u32 lightCount,
+                           float reach, D3D12_CPU_DESCRIPTOR_HANDLE renderTarget, const D3D12_VIEWPORT* viewport,
+                           const D3D12_RECT* scissor, u32 width, u32 height, float pixelsAcross, float pixelsDown,
+                           const float colour[4], int floatTarget, int* drawn)
+{
+    const D3D12_RESOURCE_STATES pixel = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    const D3D12_RESOURCE_STATES shaders =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const D3D12_RESOURCE_STATES target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    D3D12_RESOURCE_BARRIER barriers[4];
+    ld_dlss_barrier(&barriers[0], g.shadow_masks[0], pixel, shaders);
+    ld_dlss_barrier(&barriers[1], scene->depth, pixel, shaders);
+    ld_dlss_barrier(&barriers[2], scene->response, target, shaders);
+    ld_dlss_barrier(&barriers[3], g.contact_quarter[0], pixel, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    g.list->lpVtbl->ResourceBarrier(g.list, 4, barriers);
+    const int sent = ld_rt_contact(lights, lightCount, reach, g.shadow_masks[0], g.contact_quarter[0]);
+    ld_dlss_barrier(&barriers[0], g.contact_quarter[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, pixel);
+    ld_dlss_barrier(&barriers[1], g.shadow_masks[0], shaders, pixel);
+    ld_dlss_barrier(&barriers[2], scene->depth, shaders, pixel);
+    ld_dlss_barrier(&barriers[3], scene->response, shaders, target);
+    if (!sent)
+    {
+        g.list->lpVtbl->ResourceBarrier(g.list, 4, barriers);
+        g_ld_contact_stats.refused++;
+        return 0;
+    }
+    g.list->lpVtbl->ResourceBarrier(g.list, 1, barriers);
+
+    float most = ld_ao_option("LD_CONTACT_MOST", 8.0f);
+    /* The narrowest edge, where a person touches the ground: a quarter of a screen pixel, nearly the
+     * game's own hard edge (level 2 is 2 screen pixels everywhere). */
+    float least = ld_ao_option("LD_CONTACT_LEAST", 0.25f);
+    const float softer[2] = {2.0f * pixelsAcross, 2.0f * pixelsDown};     /* level 2's sigma: 2 taps of 1 screen pixel */
+    u32 sources[LD_SHADOW_SOURCES] = {SRV_WHITE, SRV_CONTACT_BLOCKERS, SRV_WHITE, SRV_WHITE, SRV_WHITE};
+
+    /* 2. The widths spread across (into the spread), then down (back into the widths). */
+    const D3D12_VIEWPORT quarterViewport = {0.0f, 0.0f, (float)g.contact_w, (float)g.contact_h, 0.0f, 1.0f};
+    const D3D12_RECT quarterScissor = {0, 0, (LONG)g.contact_w, (LONG)g.contact_h};
+    const D3D12_CPU_DESCRIPTOR_HANDLE quarterTargets[2] = {
+        rtv_handle(RTV_CONTACT_BASE + 0u), rtv_handle(RTV_CONTACT_BASE + 1u)
+    };
+    const float spreadAcross[8] = {softer[0], softer[1], 0.0f, 0.0f, least * pixelsAcross, most * pixelsAcross, 0.0f, 0.0f};
+    const float spreadDown[8] = {softer[0], softer[1], 0.0f, 0.0f, least * pixelsDown, most * pixelsDown, 0.0f, 0.0f};
+    ld_shadow_transition(g.contact_quarter[1], pixel, target);
+    g.list->lpVtbl->OMSetRenderTargets(g.list, 1, &quarterTargets[1], FALSE, NULL);
+    g.list->lpVtbl->RSSetViewports(g.list, 1, &quarterViewport);
+    g.list->lpVtbl->RSSetScissorRects(g.list, 1, &quarterScissor);
+    *drawn &= ld_shadow_pass_reading(g.contact_pso_spread[0], sources, spreadAcross);
+    ld_shadow_transition(g.contact_quarter[1], target, pixel);
+    ld_shadow_transition(g.contact_quarter[0], pixel, target);
+    g.list->lpVtbl->OMSetRenderTargets(g.list, 1, &quarterTargets[0], FALSE, NULL);
+    sources[1] = SRV_CONTACT_SPREAD;
+    *drawn &= ld_shadow_pass_reading(g.contact_pso_spread[1], sources, spreadDown);
+    ld_shadow_transition(g.contact_quarter[0], target, pixel);
+
+    /* 3. The mask blurred across by them (into mask 1); the mask, the depth and the response stay readable by
+     * all shaders until the end. */
+    ld_shadow_transition(g.shadow_masks[1], pixel, target);
+    const D3D12_VIEWPORT fullViewport = {0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
+    const D3D12_RECT fullScissor = {0, 0, (LONG)width, (LONG)height};
+    const D3D12_CPU_DESCRIPTOR_HANDLE acrossTarget = rtv_handle(RTV_SHADOW_BASE + 1u);
+    float view = ld_ao_option("LD_CONTACT_VIEW", 0.0f);
+    const float acrossConstants[8] = {0.0f, 0.0f, 0.0f, 0.0f, least * pixelsAcross, most * pixelsAcross, scene->depthOffset, 0.0f};
+    const float downConstants[8] = {colour[0], colour[1], colour[2], colour[3], least * pixelsDown, most * pixelsDown,
+                                    scene->depthOffset, view};
+    sources[0] = SRV_SHADOW_MASK0;
+    sources[1] = SRV_CONTACT_BLOCKERS;
+    sources[2] = scene->depthSlot;
+    sources[4] = scene->responseSlot;
+    g.list->lpVtbl->OMSetRenderTargets(g.list, 1, &acrossTarget, FALSE, NULL);
+    g.list->lpVtbl->RSSetViewports(g.list, 1, &fullViewport);
+    g.list->lpVtbl->RSSetScissorRects(g.list, 1, &fullScissor);
+    *drawn &= ld_shadow_pass_reading(g.contact_pso_across, sources, acrossConstants);
+    ld_shadow_transition(g.shadow_masks[1], target, pixel);
+
+    /* ... then down, and the shadow colour over the scene, alpha = strength x that. */
+    sources[3] = SRV_SHADOW_MASK1;
+    g.list->lpVtbl->OMSetRenderTargets(g.list, 1, &renderTarget, FALSE, NULL);
+    g.list->lpVtbl->RSSetViewports(g.list, 1, viewport);
+    g.list->lpVtbl->RSSetScissorRects(g.list, 1, scissor);
+    *drawn &= ld_shadow_pass_reading(g.contact_pso_down[floatTarget ? 1 : 0], sources, downConstants);
+    ld_dlss_barrier(&barriers[0], g.shadow_masks[0], shaders, pixel);
+    ld_dlss_barrier(&barriers[1], scene->depth, shaders, pixel);
+    ld_dlss_barrier(&barriers[2], scene->response, shaders, target);
+    g.list->lpVtbl->ResourceBarrier(g.list, 3, barriers);
+    g_ld_contact_stats.drawn++;
+    return 1;
+}
+
 /* Is the current draw the stencil shadow quad (see above), and if so draw
  * it soft. 1 = drawn here (the caller skips its own draw). */
-static int ld_soft_shadow_draw(const surface_t* surface, D3D12_CPU_DESCRIPTOR_HANDLE renderTarget,
+static int ld_soft_shadow_draw(const surface_t* surface, u32 depthSlot, D3D12_CPU_DESCRIPTOR_HANDLE renderTarget,
                                D3D12_CPU_DESCRIPTOR_HANDLE depthStencil, const D3D12_VIEWPORT* viewport,
                                const D3D12_RECT* scissor, float guestWidth, float guestHeight,
                                const float viewportTransform[8])
 {
-    const LONG softness = InterlockedCompareExchange(&g_ld_shadow_softness, 0, 0);
+    LONG softness = InterlockedCompareExchange(&g_ld_shadow_softness, 0, 0);
     const int traced = ld_rt_casts_shadows();
     if (!traced && (softness == 0 || g.shadow_state < 0))
     {
@@ -15855,6 +16292,15 @@ static int ld_soft_shadow_draw(const surface_t* surface, D3D12_CPU_DESCRIPTOR_HA
         (state.eq_rgb != 0x8006u && state.eq_rgb != 0u) || state.rt_count > 1u)
     {
         return 0;
+    }
+    /* Contact-hardening: every quad uses up the lights of the volumes before it. */
+    float lights[LD_RT_SHADOW_LIGHTS][4];
+    float reach = 0.0f;
+    const u32 lightCount = softness == 3 ? ld_rt_take_shadow_lights(lights, &reach) : 0u;
+    if (softness == 3)
+    {
+        ld_contact_log();
+        g_ld_contact_stats.traced += traced != 0;
     }
     if (traced)
     {
@@ -15944,10 +16390,14 @@ static int ld_soft_shadow_draw(const surface_t* surface, D3D12_CPU_DESCRIPTOR_HA
     {
         return 0;                        /* no room for the three tables: the game's own draw */
     }
+    /* Contact-hardening where rays can tell how far the casters are; softer everywhere else. */
+    ld_rt_contact_scene contactScene;
+    const int contact = softness == 3 &&
+                        ld_contact_wanted(lightCount, depthSlot, surface, targetWidth, targetHeight, &contactScene);
     /* Host pixels per screen pixel, each way (an AA target is wider). */
     const float pixelsAcross = viewport->Width / (guestWidth > 0.0f ? guestWidth : 1.0f);
     const float pixelsDown = viewport->Height / (guestHeight > 0.0f ? guestHeight : 1.0f);
-    const float tapSpacing = softness == 2 ? 1.0f : 0.5f;
+    const float tapSpacing = softness >= 2 ? 1.0f : 0.5f;
     const D3D12_CPU_DESCRIPTOR_HANDLE maskTargets[2] = {
         rtv_handle(RTV_SHADOW_BASE + 0u), rtv_handle(RTV_SHADOW_BASE + 1u)
     };
@@ -15966,6 +16416,11 @@ static int ld_soft_shadow_draw(const surface_t* surface, D3D12_CPU_DESCRIPTOR_HA
     drawn &= ld_shadow_pass(g.shadow_pso_mask, SRV_WHITE, noConstants);
     ld_shadow_transition(g.shadow_masks[0], D3D12_RESOURCE_STATE_RENDER_TARGET,
                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (contact && ld_contact_draw(&contactScene, lights, lightCount, reach, renderTarget, viewport, scissor, targetWidth,
+                                   targetHeight, pixelsAcross, pixelsDown, colour, state.rt_fp16 ? 1 : 0, &drawn))
+    {
+        return drawn;
+    }
 
     /* 2. Blurred across (into mask 1), then down (back into mask 0). */
     const D3D12_VIEWPORT fullViewport = {0.0f, 0.0f, (float)targetWidth, (float)targetHeight, 0.0f, 1.0f};

@@ -1664,10 +1664,42 @@ namespace
             shadowChanged |= ImGui::RadioButton("Soft##shadows", &shadowIndex, 1);
             ImGui::SameLine();
             shadowChanged |= ImGui::RadioButton("Softer##shadows", &shadowIndex, 2);
+            ImGui::SameLine();
+            shadowChanged |= ImGui::RadioButton("Contact-hardening (RTX cards)##shadows", &shadowIndex, 3);
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("Sharp where a character touches the ground, softer the farther the shadow falls, as the\n"
+                                  "traced sun's. By rays through the scene: needs an RTX card with Ray traced light or Ray traced\n"
+                                  "ambient occlusion on (in rooms whose light is painted on, Ray traced ambient occlusion).\n"
+                                  "Otherwise it looks like Softer.");
+            }
             if (shadowChanged)
             {
                 settings.shadows = (EngineSettings::Shadows)shadowIndex;
                 changed = true;
+            }
+            if (settings.shadows == EngineSettings::Shadows::Contact)
+            {
+                /* Only where the light or the occlusion by rays has taken the scene in. */
+                const char* contactStatus = "";
+                const bool raysRunning = rsx_live_draw_get_rtgi(&contactStatus) != 0;
+                const bool raysChosen = settings.rayTracing != EngineSettings::RayTracing::Off ||
+                                        settings.ambientOcclusion == EngineSettings::AmbientOcclusion::RayTraced;
+                if (!raysRunning && *contactStatus)
+                {
+                    ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Not available: %s. It looks like Softer.",
+                                       contactStatus);
+                }
+                else if (!raysChosen)
+                {
+                    ImGui::TextDisabled("Needs an RTX card with Ray traced light or Ray traced ambient occlusion on; "
+                                        "otherwise it looks like Softer.");
+                }
+                else if (!raysRunning)
+                {
+                    ImGui::TextDisabled("Needs the ray tracing chosen below, which applies when you next start the game; "
+                                        "Softer until then.");
+                }
             }
         }
         ImGui::TextUnformatted("Ambient occlusion (soft shading where surfaces meet)");

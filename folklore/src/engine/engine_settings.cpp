@@ -331,6 +331,10 @@ void engineSettingsLoad()
             {
                 settingsInstance.shadows = EngineSettings::Shadows::Softer;
             }
+            else if (std::strcmp(value, "contact") == 0)
+            {
+                settingsInstance.shadows = EngineSettings::Shadows::Contact;
+            }
             else
             {
                 settingsInstance.shadows = EngineSettings::Shadows::Soft;
@@ -615,11 +619,13 @@ void engineSettingsSave()
                  current.idSouls == EngineSettings::IdSouls::Original ? "original"
                  : current.idSouls == EngineSettings::IdSouls::Clear  ? "clear"
                                                                       : "smooth");
-    std::fprintf(file, "# original (hard edges), soft or softer\n");
+    std::fprintf(file, "# original (hard edges), soft, softer or contact (RTX cards with ray traced light or ray traced "
+                       "ambient occlusion on: sharp where characters touch the ground, wider further away; else as softer)\n");
     std::fprintf(file, "shadows = %s\n",
-                 current.shadows == EngineSettings::Shadows::Original ? "original"
-                 : current.shadows == EngineSettings::Shadows::Softer ? "softer"
-                                                                      : "soft");
+                 current.shadows == EngineSettings::Shadows::Original  ? "original"
+                 : current.shadows == EngineSettings::Shadows::Softer  ? "softer"
+                 : current.shadows == EngineSettings::Shadows::Contact ? "contact"
+                                                                       : "soft");
     std::fprintf(file, "# grass, leaves and fences with smooth edges instead of cut pixel by pixel\n");
     std::fprintf(file, "soft_foliage = %d\n", current.softCutouts ? 1 : 0);
     std::fprintf(file, "# water reflections (drawn smaller than the screen by the game) at the render resolution\n");

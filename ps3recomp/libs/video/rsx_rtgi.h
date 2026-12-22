@@ -43,8 +43,15 @@ enum {
     RSX_RTGI_HOLES = 2,             /* it covers as much as its cells' alpha says */
     RSX_RTGI_BLENDED = 4,           /* the same */
     RSX_RTGI_REVERSED = 8,          /* its corners go round the other way */
-    RSX_RTGI_LEAVES = 16            /* plants: some of the light gets through them */
+    RSX_RTGI_LEAVES = 16,           /* plants: some of the light gets through them */
+    RSX_RTGI_PEOPLE = 32            /* one of the people: the rays of rsx_rtgi_contact_shadows meet only these */
 };
+
+/* The instances' masks: what stands still and is kept, and what is filled anew
+ * every frame (people always are: they move). The light and the occlusion trace
+ * through both. */
+#define RSX_RTGI_KEPT_INSTANCE 1u
+#define RSX_RTGI_MOVING_INSTANCE 2u
 
 /* Some triangles that belong together: `count` cells from `first`. */
 typedef struct rsx_rtgi_piece
@@ -152,6 +159,33 @@ typedef struct rsx_rtgi_occlusion
     struct ID3D12Resource* term;    /* R8_UINT: 84 is nothing in the way, 252 three times as much light */
 } rsx_rtgi_occlusion;
 int rsx_rtgi_occlude(const rsx_rtgi_occlusion* occlusion);
+
+/* How far away what casts the game's stencil shadows is (rsx_rtgi_contact.hlsl):
+ * rays through the structure of the last run, which has to be in the same frame
+ * and scene, from the shadow toward its light, that meet nothing but people.
+ * For each block of 4 x 4 pixels of the scene one ray, from its shadowed pixel
+ * nearest the middle; it writes how wide the shadow's edge is there, as the
+ * traced sun's (sunLost, rsx_rtgi_light.hlsl): the sigma of a Gaussian across and
+ * down, in the scene's texels (0: nobody was met), and how much of the block is
+ * in the shadow. All pictures in NON_PIXEL_SHADER_RESOURCE but `blockers`:
+ * UNORDERED_ACCESS. Leaves the list's descriptor heaps and compute state
+ * changed; 0: nothing was done. */
+typedef struct rsx_rtgi_contact
+{
+    struct ID3D12GraphicsCommandList* list;
+    uint32_t width, height;         /* of the scene, in texels: the last run's */
+    float lights[4][4];             /* xyz - place * w points to a light, in the rays' world */
+    uint32_t lightCount;
+    float reach;                    /* nothing further away casts a shadow */
+    float discRadius;               /* the light's disc, one unit away (as rsx_rtgi_frame.sunWidth) */
+    float rayStart;                 /* the rays' TMin */
+    uint32_t instances;             /* the masks of the instances the rays go through */
+    struct ID3D12Resource* depth;   /* R32_FLOAT, as the light gets it */
+    struct ID3D12Resource* marks;   /* R8_UNORM: 1 where the game's shadow falls */
+    struct ID3D12Resource* response; /* the scene's response (rsx_rtgi_frame.response): its alpha tells people */
+    struct ID3D12Resource* blockers; /* R16G16B16A16_FLOAT, (width + 3) / 4 x (height + 3) / 4 */
+} rsx_rtgi_contact;
+int rsx_rtgi_contact_shadows(const rsx_rtgi_contact* contact);
 
 /* How long the steps take on the card in a frame, in ms: the structure,
  * the rays, the probes, the scene, the occlusion; the mean since the last call.

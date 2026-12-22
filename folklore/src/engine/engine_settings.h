@@ -234,12 +234,17 @@ struct EngineSettings
     bool rayReconstruction = false;
     /* Shadows: the characters' stencil shadows with the game's hard edges,
      * or with soft ones (the shadow's mask blurred, 0.5 or 1 screen pixel
-     * per tap; patches/0064). Applies at once. */
+     * per tap; patches/0064). Contact: for RTX cards, the edge sharp where a
+     * character touches the ground and wider the further the shadow falls,
+     * as the traced sun's, by rays through the scene; only where the ray
+     * traced light or the ray traced ambient occlusion has taken it in, and
+     * as Softer everywhere else. Applies at once. */
     enum class Shadows
     {
         Original,
         Soft,
         Softer,
+        Contact,
     };
     Shadows shadows = Shadows::Soft;
     /* Soft-edged foliage: grass, leaves and fences (cut-out textures) with

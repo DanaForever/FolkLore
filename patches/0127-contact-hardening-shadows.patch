@@ -1,0 +1,1279 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -266,6 +266,7 @@
+     rtgi_shader(cells "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_cells.hlsl" main)
+     rtgi_shader(light "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_light.hlsl" main)
+     rtgi_shader(occlude "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_occlude.hlsl" main)
++    rtgi_shader(contact "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_rtgi_contact.hlsl" main)
+     set(RTGI_SOURCES "${RTXGI_DIR}/src/Math.cpp" "${RTXGI_DIR}/src/ddgi/DDGIVolume.cpp"
+         "${RTXGI_DIR}/src/ddgi/gfx/DDGIVolume_D3D12.cpp")
+     set_source_files_properties(${RTGI_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")  # upstream code
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -288,7 +288,10 @@
+ #define SRV_RT_NOISE      (SRV_RT_OWN + 9)
+ #define SRV_RT_CALM       (SRV_RT_OWN + 11)
+ #define UAV_RT_CALM       (SRV_RT_OWN + 13)
+-#define SRV_CPU_HEAP_TOTAL (SRV_RT_OWN + 15)
++/* Contact-hardening shadows (ld_contact_draw): the widths the rays found, and their spread. */
++#define SRV_CONTACT_BLOCKERS (SRV_RT_OWN + 15)
++#define SRV_CONTACT_SPREAD (SRV_RT_OWN + 16)
++#define SRV_CPU_HEAP_TOTAL (SRV_RT_OWN + 17)
+ /* RTVs after the back buffers' and the surfaces': SMAA's three, the shadow
+  * masks' two, HDR's two, DLSS's one, frame generation's one and its finished
+  * frames' six. */
+@@ -299,7 +302,9 @@
+  * beside the scene for each of the two sizes that may have. */
+ #define RTV_RT_CELLS      (RTV_FG_SLOTS + 6)
+ #define RTV_RT_SCENE      (RTV_RT_CELLS + 3)
+-#define RTV_HEAP_TOTAL    (RTV_RT_SCENE + 6)
++/* Contact-hardening shadows: its two textures a quarter as large as the scene. */
++#define RTV_CONTACT_BASE  (RTV_RT_SCENE + 6)
++#define RTV_HEAP_TOTAL    (RTV_CONTACT_BASE + 2)
+ #define SRV_TABLE_SIZE   16
+ /* Both banks together; each frame gets SRV_BANK_TABLES. */
+ #define SRV_RING_TABLES  8192
+@@ -665,6 +670,13 @@
+     ID3D12PipelineState*       shadow_pso_composite[2]; /* R8G8B8A8 and R16G16B16A16F targets */
+     ID3D12Resource*            shadow_masks[2];
+     u32                        shadow_w, shadow_h;
++    /* Contact-hardening shadows (ld_contact_draw). */
++    int                        contact_state;    /* 0 not tried, 1 ready, -1 unavailable */
++    ID3D12PipelineState*       contact_pso_spread[2]; /* across (R32G32B32A32F), down (R16G16B16A16F) */
++    ID3D12PipelineState*       contact_pso_across;
++    ID3D12PipelineState*       contact_pso_down[2];   /* R8G8B8A8 and R16G16B16A16F targets */
++    ID3D12Resource*            contact_quarter[2];    /* the widths (the rays', then the spread's), the spread across */
++    u32                        contact_w, contact_h;
+     rsx_live_guest_ptr_fn      guest_ptr;
+     void*                      guest_user;
+ 
+@@ -718,7 +730,8 @@
+ #define LD_HDR_STAGE_UI    3u    /* the scene as it was, the UI drawn over it: without HDR, for frame generation */
+ static volatile LONG g_ld_hud_layout = 1;        /* ultrawide HUD: 0 stretched, 1 centred 16:9, 2 edges */
+ static volatile LONG g_ld_hud_edge = 100;        /* edges: how far out, 0 (centred) - 100 (screen edge) % */
+-static volatile LONG g_ld_shadow_softness = 0;   /* stencil shadow edges: 0 the game's, 1 soft, 2 softer */
++static volatile LONG g_ld_shadow_softness = 0;   /* stencil shadow edges: 0 the game's, 1 soft, 2 softer, 3 contact
++                                                  * (edges by rays; softer where there are none) */
+ static volatile LONG g_ld_repeat_draws = 1;      /* the repeat-draw fast path (ld_repeat_draw) */
+ static volatile LONG g_ld_soft_cutouts = 1;      /* cut-outs with soft edges (render_state_t.alpha_coverage) */
+ static volatile LONG g_ld_full_res_effects = 1;  /* reduced-size 3D passes at the render scale (surface_t.raised) */
+@@ -3270,7 +3283,7 @@
+ 
+ void rsx_live_draw_set_shadow_softness(int level)
+ {
+-    InterlockedExchange(&g_ld_shadow_softness, (level == 1 || level == 2) ? level : 0);
++    InterlockedExchange(&g_ld_shadow_softness, (level >= 1 && level <= 3) ? level : 0);
+ }
+ 
+ void rsx_live_draw_set_soft_cutouts(int enabled)
+@@ -9490,7 +9503,7 @@
+ }
+ 
+ static const float* dc_vertex_attr_canonical(u32 vertex, u32 attr, float fallback[4]);
+-static int ld_soft_shadow_draw(const surface_t* surface, D3D12_CPU_DESCRIPTOR_HANDLE renderTarget,
++static int ld_soft_shadow_draw(const surface_t* surface, u32 depthSlot, D3D12_CPU_DESCRIPTOR_HANDLE renderTarget,
+                                D3D12_CPU_DESCRIPTOR_HANDLE depthStencil, const D3D12_VIEWPORT* viewport,
+                                const D3D12_RECT* scissor, float guestWidth, float guestHeight,
+                                const float viewportTransform[8]);
+@@ -13195,6 +13208,7 @@
+             }
+         }
+     }
++    ld_rt_note_shadow_volume();          /* before the repeat path: the volumes may be drawn again */
+     const u32 prim = g.rsx.current_primitive;
+     if (ld_repeat_draw(prim))
+     {
+@@ -14277,7 +14291,7 @@
+     }
+     int softShadowDrawn = 0;
+     if (have_dsv && current_zslot &&
+-        ld_soft_shadow_draw(drawSurface, rtv, dsv, &dvp, &sc, Wv, Hv, xf)) {
++        ld_soft_shadow_draw(drawSurface, current_zslot, rtv, dsv, &dvp, &sc, Wv, Hv, xf)) {
+         /* Drawn by the soft shadow passes instead. */
+         softShadowDrawn = 1;
+         g_ld_frame_soft_shadows++;
+@@ -15598,6 +15612,9 @@
+  * Only that exact draw is taken (stencil GREATER 0x80, masks 0xFF, blend
+  * SRC_ALPHA / ONE_MINUS_SRC_ALPHA, no depth test, covering the whole target,
+  * one constant vertex colour); anything else draws as it always did.
++ * Contact-hardening (3) blurs the same mask by how far away the character
++ * casting the shadow is, where rays can tell (ld_contact_draw); elsewhere it
++ * is softer.
+  * -----------------------------------------------------------------------*/
+ #define RTV_SHADOW_BASE (RTV_SMAA_BASE + 3)
+ 
+@@ -15694,12 +15711,13 @@
+     return state;
+ }
+ 
+-/* Root signature: b0 = 8 root constants, t0 = one-SRV table. */
++/* Root signature: b0 = 8 root constants, t0-t4 = one table (contact-hardening reads five; the others t0). */
++#define LD_SHADOW_SOURCES 5u
+ static int ld_shadow_make_pipelines(void)
+ {
+     D3D12_DESCRIPTOR_RANGE maskRange = {0};
+     maskRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+-    maskRange.NumDescriptors = 1;
++    maskRange.NumDescriptors = LD_SHADOW_SOURCES;
+     D3D12_ROOT_PARAMETER parameters[2] = {0};
+     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+     parameters[0].Constants.ShaderRegister = 0;
+@@ -15805,15 +15823,15 @@
+     g.list->lpVtbl->ResourceBarrier(g.list, 1, &barrier);
+ }
+ 
+-/* One full-screen triangle with `pipeline`, reading SRV `sourceSlot`. */
+-static int ld_shadow_pass(ID3D12PipelineState* pipeline, u32 sourceSlot, const float constants[8])
++/* One full-screen triangle with `pipeline`, reading SRVs `sources` as t0-t4. */
++static int ld_shadow_pass_reading(ID3D12PipelineState* pipeline, const u32 sources[LD_SHADOW_SOURCES],
++                                  const float constants[8])
+ {
+     u32 slots[SRV_TABLE_SIZE];
+     for (u32 slotIndex = 0; slotIndex < SRV_TABLE_SIZE; slotIndex++)
+     {
+-        slots[slotIndex] = SRV_WHITE;
+-    }
+-    slots[0] = sourceSlot;
++        slots[slotIndex] = slotIndex < LD_SHADOW_SOURCES ? sources[slotIndex] : SRV_WHITE;
++    }
+     if (g.srv_ring_used >= ld_srv_end())
+     {
+         return 0;
+@@ -15834,14 +15852,433 @@
+     return 1;
+ }
+ 
++/* One full-screen triangle with `pipeline`, reading SRV `sourceSlot`. */
++static int ld_shadow_pass(ID3D12PipelineState* pipeline, u32 sourceSlot, const float constants[8])
++{
++    const u32 sources[LD_SHADOW_SOURCES] = {sourceSlot, SRV_WHITE, SRV_WHITE, SRV_WHITE, SRV_WHITE};
++    return ld_shadow_pass_reading(pipeline, sources, constants);
++}
++
++/* ---------------------------------------------------------------------------
++ * Contact-hardening shadows (level 3). The game's shadow and its colour stay,
++ * and so does its hard mask; only how wide the edge is changes: sharp where a
++ * character touches the ground, wider the further its shadow falls, as the
++ * traced sun's (a disc of 0.03 rad: sigma = 0.015 x the distance to the
++ * caster). After the mask:
++ *   1. rays (rsx_rtgi_contact.hlsl, through the ray traced light's structure)
++ *      from one shadowed pixel in each block of 4 x 4 toward the game's shadow
++ *      light (c467 at its volumes, ld_rt_note_shadow_volume), meeting only
++ *      people: the width there, across and down by what a pixel covers;
++ *   2. two spreads a quarter as large: every block's width reaches as far as
++ *      its own edge would, so the lit side of an edge gets it as well; blocks
++ *      whose ray met nobody count as near a shadow, but not for the width,
++ *      and where no width reaches it is softer's;
++ *   3. the mask blurred across and then down over the scene by that width (1 to
++ *      LD_CONTACT_MOST = 8 screen pixels), over the same surface only: people
++ *      and the sky take nothing, and people keep the game's shadow as it is.
++ * Only where the structure is there already, of this picture (ray traced light,
++ * or ray traced ambient occlusion); everywhere else the quad is drawn as
++ * softer. LD_CONTACT_VIEW=1 shows the widths ([shadow] contact log lines).
++ * -----------------------------------------------------------------------*/
++/* Its pixel shaders, in two literals, as C asks no compiler to take longer ones (ld_contact_make_pipelines joins them). */
++static const char k_ld_contact_hlsl_head[] =
++    "cbuffer ContactConstants : register(b0)\n"
++    "{\n"
++    "    float4 colour;       /* the last pass: the game's shadow colour; the spreads: xy the 'softer' sigma across and down */\n"
++    "    float least;         /* the narrowest sigma along the pass, in host pixels */\n"
++    "    float most;          /* ... and the widest */\n"
++    "    float depthOffset;   /* rsx_rtgi_frame.depthToDistance[0]: distance = [1] / (depth - this) */\n"
++    "    float view;          /* LD_CONTACT_VIEW */\n"
++    "};\n"
++    "Texture2D<float> marks : register(t0);        /* the game's shadow, hard: 1 where it falls */\n"
++    "Texture2D<float4> widths : register(t1);      /* a quarter as large: what the rays found, then the spreads */\n"
++    "Texture2D<float> depth : register(t2);        /* the scene's */\n"
++    "Texture2D<float> acrossDone : register(t3);   /* the blur across */\n"
++    "Texture2D<float4> response : register(t4);    /* a x 3: what kind of thing a pixel is, 2 people */\n"
++    "/* A quarter as large: every block of the shadow reaches out as far as its own edge\n"
++    " * would, and what reaches a place counts by how much shadow sends it and how near. */\n"
++    "float4 spreadSum(int2 here, int2 axis, bool first)\n"
++    "{\n"
++    "    uint width, height;\n"
++    "    widths.GetDimensions(width, height);\n"
++    "    const int2 last = int2(width, height) - 1;\n"
++    "    const int reach = (int)ceil(0.75 * most);\n"
++    "    float4 sum = 0.0;\n"
++    "    [loop] for (int k = -reach; k <= reach; k++)\n"
++    "    {\n"
++    "        const int2 at = here + axis * k;\n"
++    "        if (any(at < 0) || any(at > last))\n"
++    "        {\n"
++    "            continue;\n"
++    "        }\n"
++    "        const float4 block = widths.Load(int3(at, 0));\n"
++    "        const float apart = 4.0 * (float)k;\n"
++    "        if (first)\n"
++    "        {\n"
++    "            const bool known = block.x > 0.0;\n"
++    "            const float s = clamp(known ? block.x : colour.x, least, most);\n"
++    "            const float weight = block.z * exp(-apart * apart / (2.0 * s * s)) / s;\n"
++    "            sum += weight * float4(known ? block.xy : float2(0.0, 0.0), known ? 1.0 : 0.0, 1.0);\n"
++    "        }\n"
++    "        else\n"
++    "        {\n"
++    "            const float s = clamp(block.z > 0.0 ? block.y / block.z : colour.y, least, most);\n"
++    "            sum += block * (exp(-apart * apart / (2.0 * s * s)) / s);\n"
++    "        }\n"
++    "    }\n"
++    "    return sum;\n"
++    "}\n"
++    "float4 contactSpreadAcrossPs(float4 position : SV_Position) : SV_Target\n"
++    "{\n"
++    "    return spreadSum(int2(position.xy), int2(1, 0), true);\n"
++    "}\n"
++    "/* Sigma across and down, near a shadow, known by rays. Where the rays met nobody\n"
++    " * nearby, the width is 'softer''s. */\n"
++    "float4 contactSpreadDownPs(float4 position : SV_Position) : SV_Target\n"
++    "{\n"
++    "    const float4 sum = spreadSum(int2(position.xy), int2(0, 1), false);\n"
++    "    const bool known = sum.z > 0.02 * sum.w && sum.z > 0.0;\n"
++    "    return float4(known ? sum.xy / sum.z : colour.xy, sum.w > 0.0 ? 1.0 : 0.0, known ? 1.0 : 0.0);\n"
++    "}\n"
++    "bool person(int2 at)\n"
++    "{\n"
++    "    return round(response.Load(int3(at, 0)).a * 3.0) == 2.0;\n"
++    "}\n"
++    "float hard(int2 at)\n"
++    "{\n"
++    "    return marks.Load(int3(at, 0)) > 0.75 ? 1.0 : 0.0;\n"
++    "}\n"
++    "/* The spreads' result at a pixel, between the four blocks around it. */\n"
++    "float4 widthAt(int2 here)\n"
++    "{\n"
++    "    uint width, height;\n"
++    "    widths.GetDimensions(width, height);\n"
++    "    const int2 last = int2(width, height) - 1;\n"
++    "    const float2 at = (float2(here) + 0.5) / 4.0 - 0.5;\n"
++    "    const int2 first = (int2)floor(at);\n"
++    "    const float2 part = at - (float2)first;\n"
++    "    const float4 above = lerp(widths.Load(int3(clamp(first, int2(0, 0), last), 0)),\n"
++    "                              widths.Load(int3(clamp(first + int2(1, 0), int2(0, 0), last), 0)), part.x);\n"
++    "    const float4 below = lerp(widths.Load(int3(clamp(first + int2(0, 1), int2(0, 0), last), 0)),\n"
++    "                              widths.Load(int3(clamp(first + int2(1, 1), int2(0, 0), last), 0)), part.x);\n"
++    "    return lerp(above, below, part.y);\n"
++    "}\n";
++static const char k_ld_contact_hlsl_tail[] =
++    "/* The game's shadow blurred along `axis` by a Gaussian of the width there, over\n"
++    " * what lies on the same surface only: neither people nor the sky take it. */\n"
++    "float blurred(int2 here, int2 axis, bool down, float4 widthHere)\n"
++    "{\n"
++    "    uint width, height;\n"
++    "    marks.GetDimensions(width, height);\n"
++    "    const int2 last = int2(width, height) - 1;\n"
++    "    const float own = down ? acrossDone.Load(int3(here, 0)) : hard(here);\n"
++    "    const float centre = depth.Load(int3(here, 0));\n"
++    "    if (widthHere.z <= 0.0 || centre >= 1.0)\n"
++    "    {\n"
++    "        return own;\n"
++    "    }\n"
++    "    const float sigma = clamp(down ? widthHere.y : widthHere.x, least, most);\n"
++    "    /* Depth is straight across a flat surface: from the neighbour nearer in depth. */\n"
++    "    const float before = depth.Load(int3(clamp(here - axis, int2(0, 0), last), 0));\n"
++    "    const float after = depth.Load(int3(clamp(here + axis, int2(0, 0), last), 0));\n"
++    "    const float slope = abs(after - centre) < abs(centre - before) ? after - centre : centre - before;\n"
++    "    const float tolerance = max(0.03 * abs(centre - depthOffset), 1.0e-7);     /* 3 % of the distance */\n"
++    "    const float spacing = max(1.0, 3.0 * sigma / 24.0);\n"
++    "    const int taps = (int)ceil(3.0 * sigma / spacing);\n"
++    "    float sum = 0.0;\n"
++    "    float weights = 0.0;\n"
++    "    [loop] for (int k = -taps; k <= taps; k++)\n"
++    "    {\n"
++    "        const int2 at = here + axis * (int)round((float)k * spacing);\n"
++    "        if (any(at < 0) || any(at > last))\n"
++    "        {\n"
++    "            continue;\n"
++    "        }\n"
++    "        const float z = depth.Load(int3(at, 0));\n"
++    "        if (z >= 1.0 || person(at))\n"
++    "        {\n"
++    "            continue;\n"
++    "        }\n"
++    "        const float off = (float)dot(at - here, axis);\n"
++    "        const float weight = exp(-off * off / (2.0 * sigma * sigma)) *\n"
++    "                             saturate(1.0 - abs(z - (centre + slope * off)) / tolerance);\n"
++    "        sum += weight * (down ? acrossDone.Load(int3(at, 0)) : hard(at));\n"
++    "        weights += weight;\n"
++    "    }\n"
++    "    return weights > 0.0 ? sum / weights : own;\n"
++    "}\n"
++    "float4 contactAcrossPs(float4 position : SV_Position) : SV_Target\n"
++    "{\n"
++    "    const int2 here = int2(position.xy);\n"
++    "    return float4(person(here) ? hard(here) : blurred(here, int2(1, 0), false, widthAt(here)), 0.0, 0.0, 0.0);\n"
++    "}\n"
++    "/* People keep the game's own shadow on them, as it is. LD_CONTACT_VIEW: red the\n"
++    " * width down / the widest, green near a shadow, blue known by rays; people magenta. */\n"
++    "float4 contactDownPs(float4 position : SV_Position) : SV_Target\n"
++    "{\n"
++    "    const int2 here = int2(position.xy);\n"
++    "    const bool someone = person(here);\n"
++    "    const float4 widthHere = widthAt(here);\n"
++    "    if (view > 0.5)\n"
++    "    {\n"
++    "        return someone ? float4(1.0, 0.0, 1.0, 0.5) : float4(saturate(widthHere.y / most), widthHere.z, widthHere.w, 0.8);\n"
++    "    }\n"
++    "    const float coverage = someone ? hard(here) : blurred(here, int2(0, 1), true, widthHere);\n"
++    "    return float4(colour.rgb, colour.a * coverage);\n"
++    "}\n";
++
++/* Why contact-hardening drew as softer: for the [shadow] contact log lines. */
++static struct {
++    u32 logFrame;
++    u32 drawn, noStructure, noLights, otherSurface, refused, ringFull, traced, unavailable;
++} g_ld_contact_stats;
++
++static void ld_contact_log(void)
++{
++    if (g_ld_frames - g_ld_contact_stats.logFrame < 300u)
++    {
++        return;
++    }
++    g_ld_contact_stats.logFrame = g_ld_frames;
++    const float* light = g_ld_rt_shadow_lights.last;
++    fprintf(stderr,
++            "[shadow] contact: %u drawn, %u no structure, %u no lights, %u other surface, %u rays refused, %u ring full, "
++            "%u traced sun, %u unavailable; light %.3f %.3f %.3f %.3f (%u of them), reach %.0f, moved %u, dropped %u, "
++            "kept people %u\n",
++            g_ld_contact_stats.drawn, g_ld_contact_stats.noStructure, g_ld_contact_stats.noLights,
++            g_ld_contact_stats.otherSurface, g_ld_contact_stats.refused, g_ld_contact_stats.ringFull,
++            g_ld_contact_stats.traced, g_ld_contact_stats.unavailable, (double)light[0], (double)light[1],
++            (double)light[2], (double)light[3], g_ld_rt_shadow_lights.lastCount,
++            (double)g_ld_rt_shadow_lights.lastReach, g_ld_rt_shadow_lights.moved, g_ld_rt_shadow_lights.dropped,
++            g_ld_rt_shadow_lights.keptPeople);
++    g_ld_contact_stats.drawn = g_ld_contact_stats.noStructure = g_ld_contact_stats.noLights = 0;
++    g_ld_contact_stats.otherSurface = g_ld_contact_stats.refused = g_ld_contact_stats.ringFull = 0;
++    g_ld_contact_stats.traced = g_ld_contact_stats.unavailable = 0;
++    g_ld_rt_shadow_lights.moved = g_ld_rt_shadow_lights.dropped = 0;
++}
++
++static int ld_contact_make_pipelines(void)
++{
++    static const char* const entries[4] = {"contactSpreadAcrossPs", "contactSpreadDownPs", "contactAcrossPs",
++                                           "contactDownPs"};
++    char source[sizeof(k_ld_contact_hlsl_head) + sizeof(k_ld_contact_hlsl_tail) - 1u];
++    memcpy(source, k_ld_contact_hlsl_head, sizeof(k_ld_contact_hlsl_head) - 1u);
++    memcpy(source + sizeof(k_ld_contact_hlsl_head) - 1u, k_ld_contact_hlsl_tail, sizeof(k_ld_contact_hlsl_tail));
++    ID3DBlob* vertexShader = ld_smaa_compile(k_ld_shadow_hlsl, sizeof(k_ld_shadow_hlsl) - 1u, "shadowVs", "vs_5_0");
++    ID3DBlob* pixelShaders[4] = {NULL, NULL, NULL, NULL};
++    int compiled = vertexShader != NULL;
++    for (u32 shaderIndex = 0; shaderIndex < 4; shaderIndex++)
++    {
++        pixelShaders[shaderIndex] = ld_smaa_compile(source, sizeof(source) - 1u, entries[shaderIndex], "ps_5_0");
++        compiled &= pixelShaders[shaderIndex] != NULL;
++    }
++    int status = -1;
++    if (compiled)
++    {
++        g.contact_pso_spread[0] = ld_shadow_pipeline(vertexShader, pixelShaders[0], DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0);
++        g.contact_pso_spread[1] = ld_shadow_pipeline(vertexShader, pixelShaders[1], DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 0);
++        g.contact_pso_across = ld_shadow_pipeline(vertexShader, pixelShaders[2], DXGI_FORMAT_R8_UNORM, 0, 0);
++        g.contact_pso_down[0] = ld_shadow_pipeline(vertexShader, pixelShaders[3], DXGI_FORMAT_R8G8B8A8_UNORM, 0, 1);
++        g.contact_pso_down[1] = ld_shadow_pipeline(vertexShader, pixelShaders[3], DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 1);
++        if (g.contact_pso_spread[0] && g.contact_pso_spread[1] && g.contact_pso_across && g.contact_pso_down[0] &&
++            g.contact_pso_down[1])
++        {
++            status = 0;
++        }
++    }
++    if (vertexShader)
++    {
++        vertexShader->lpVtbl->Release(vertexShader);
++    }
++    for (u32 shaderIndex = 0; shaderIndex < 4; shaderIndex++)
++    {
++        if (pixelShaders[shaderIndex])
++        {
++            pixelShaders[shaderIndex]->lpVtbl->Release(pixelShaders[shaderIndex]);
++        }
++    }
++    return status;
++}
++
++/* The two textures a quarter as large as the target (width x height), in
++ * PIXEL_SHADER_RESOURCE at rest: the widths, which the rays write and the
++ * spread down then holds, and the spread across, which needs more precision. */
++static int ld_contact_size(u32 width, u32 height)
++{
++    const u32 quarterWidth = (width + 3u) / 4u;
++    const u32 quarterHeight = (height + 3u) / 4u;
++    if (g.contact_quarter[0] && g.contact_quarter[1] && g.contact_w == quarterWidth && g.contact_h == quarterHeight)
++    {
++        return 0;
++    }
++    for (u32 textureIndex = 0; textureIndex < 2; textureIndex++)
++    {
++        retire_texture(g.contact_quarter[textureIndex]);
++        g.contact_quarter[textureIndex] = NULL;
++    }
++    g.contact_w = 0;
++    g.contact_h = 0;
++    static const DXGI_FORMAT formats[2] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
++    static const u32 slots[2] = {SRV_CONTACT_BLOCKERS, SRV_CONTACT_SPREAD};
++    for (u32 textureIndex = 0; textureIndex < 2; textureIndex++)
++    {
++        const D3D12_RESOURCE_FLAGS flags = (D3D12_RESOURCE_FLAGS)(
++            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | (textureIndex == 0 ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : 0));
++        g.contact_quarter[textureIndex] =
++            ld_dlss_texture(quarterWidth, quarterHeight, formats[textureIndex], flags, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
++                            textureIndex == 0 ? L"contact widths" : L"contact spread");
++        if (!g.contact_quarter[textureIndex])
++        {
++            return -1;
++        }
++        g.dev->lpVtbl->CreateRenderTargetView(g.dev, g.contact_quarter[textureIndex], NULL,
++                                              rtv_handle(RTV_CONTACT_BASE + textureIndex));
++        srv_write(slots[textureIndex], g.contact_quarter[textureIndex]);
++    }
++    g.contact_w = quarterWidth;
++    g.contact_h = quarterHeight;
++    fprintf(stderr, "[shadow] contact textures %ux%u\n", quarterWidth, quarterHeight);
++    return 0;
++}
++
++/* Whether the quad drawn into `surface` (width x height, depth buffer
++ * `depthSlot`) gets contact-hardening; if not, why not is counted. */
++static int ld_contact_wanted(u32 lightCount, u32 depthSlot, const surface_t* surface, u32 width, u32 height,
++                             ld_rt_contact_scene* scene)
++{
++    const u32 reason = ld_rt_contact_ready(depthSlot, surface, width, height, scene);
++    if (reason)
++    {
++        g_ld_contact_stats.noStructure += reason == 1u;
++        g_ld_contact_stats.otherSurface += reason == 2u;
++        g_ld_contact_stats.refused += reason == 3u;
++        return 0;
++    }
++    if (!lightCount)
++    {
++        g_ld_contact_stats.noLights++;
++        return 0;
++    }
++    if (g.contact_state == 0)
++    {
++        g.contact_state = ld_contact_make_pipelines() == 0 ? 1 : -1;
++        fprintf(stderr, g.contact_state == 1 ? "[shadow] contact-hardening ready\n"
++                                             : "[shadow] contact-hardening unavailable; softer\n");
++    }
++    if (g.contact_state != 1 || ld_contact_size(width, height) != 0)
++    {
++        g_ld_contact_stats.unavailable++;
++        return 0;
++    }
++    if (g.srv_ring_used + 4u >= ld_srv_end())
++    {
++        g_ld_contact_stats.ringFull++;          /* five tables with the mask's; softer needs four */
++        return 0;
++    }
++    return 1;
++}
++
++/* After the mask (1 where the game's shadow falls, in PIXEL_SHADER_RESOURCE):
++ * the rest of contact-hardening, ending in the shadow colour over the scene.
++ * 1: drawn, with the passes' results in `drawn`; 0: the rays could not be sent,
++ * nothing more was drawn and every state is as it was. */
++static int ld_contact_draw(const ld_rt_contact_scene* scene, float lights[LD_RT_SHADOW_LIGHTS][4], u32 lightCount,
++                           float reach, D3D12_CPU_DESCRIPTOR_HANDLE renderTarget, const D3D12_VIEWPORT* viewport,
++                           const D3D12_RECT* scissor, u32 width, u32 height, float pixelsAcross, float pixelsDown,
++                           const float colour[4], int floatTarget, int* drawn)
++{
++    const D3D12_RESOURCE_STATES pixel = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    const D3D12_RESOURCE_STATES shaders =
++        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    const D3D12_RESOURCE_STATES target = D3D12_RESOURCE_STATE_RENDER_TARGET;
++    D3D12_RESOURCE_BARRIER barriers[4];
++    ld_dlss_barrier(&barriers[0], g.shadow_masks[0], pixel, shaders);
++    ld_dlss_barrier(&barriers[1], scene->depth, pixel, shaders);
++    ld_dlss_barrier(&barriers[2], scene->response, target, shaders);
++    ld_dlss_barrier(&barriers[3], g.contact_quarter[0], pixel, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    g.list->lpVtbl->ResourceBarrier(g.list, 4, barriers);
++    const int sent = ld_rt_contact(lights, lightCount, reach, g.shadow_masks[0], g.contact_quarter[0]);
++    ld_dlss_barrier(&barriers[0], g.contact_quarter[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, pixel);
++    ld_dlss_barrier(&barriers[1], g.shadow_masks[0], shaders, pixel);
++    ld_dlss_barrier(&barriers[2], scene->depth, shaders, pixel);
++    ld_dlss_barrier(&barriers[3], scene->response, shaders, target);
++    if (!sent)
++    {
++        g.list->lpVtbl->ResourceBarrier(g.list, 4, barriers);
++        g_ld_contact_stats.refused++;
++        return 0;
++    }
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, barriers);
++
++    float most = ld_ao_option("LD_CONTACT_MOST", 8.0f);
++    /* The narrowest edge, where a person touches the ground: a quarter of a screen pixel, nearly the
++     * game's own hard edge (level 2 is 2 screen pixels everywhere). */
++    float least = ld_ao_option("LD_CONTACT_LEAST", 0.25f);
++    const float softer[2] = {2.0f * pixelsAcross, 2.0f * pixelsDown};     /* level 2's sigma: 2 taps of 1 screen pixel */
++    u32 sources[LD_SHADOW_SOURCES] = {SRV_WHITE, SRV_CONTACT_BLOCKERS, SRV_WHITE, SRV_WHITE, SRV_WHITE};
++
++    /* 2. The widths spread across (into the spread), then down (back into the widths). */
++    const D3D12_VIEWPORT quarterViewport = {0.0f, 0.0f, (float)g.contact_w, (float)g.contact_h, 0.0f, 1.0f};
++    const D3D12_RECT quarterScissor = {0, 0, (LONG)g.contact_w, (LONG)g.contact_h};
++    const D3D12_CPU_DESCRIPTOR_HANDLE quarterTargets[2] = {
++        rtv_handle(RTV_CONTACT_BASE + 0u), rtv_handle(RTV_CONTACT_BASE + 1u)
++    };
++    const float spreadAcross[8] = {softer[0], softer[1], 0.0f, 0.0f, least * pixelsAcross, most * pixelsAcross, 0.0f, 0.0f};
++    const float spreadDown[8] = {softer[0], softer[1], 0.0f, 0.0f, least * pixelsDown, most * pixelsDown, 0.0f, 0.0f};
++    ld_shadow_transition(g.contact_quarter[1], pixel, target);
++    g.list->lpVtbl->OMSetRenderTargets(g.list, 1, &quarterTargets[1], FALSE, NULL);
++    g.list->lpVtbl->RSSetViewports(g.list, 1, &quarterViewport);
++    g.list->lpVtbl->RSSetScissorRects(g.list, 1, &quarterScissor);
++    *drawn &= ld_shadow_pass_reading(g.contact_pso_spread[0], sources, spreadAcross);
++    ld_shadow_transition(g.contact_quarter[1], target, pixel);
++    ld_shadow_transition(g.contact_quarter[0], pixel, target);
++    g.list->lpVtbl->OMSetRenderTargets(g.list, 1, &quarterTargets[0], FALSE, NULL);
++    sources[1] = SRV_CONTACT_SPREAD;
++    *drawn &= ld_shadow_pass_reading(g.contact_pso_spread[1], sources, spreadDown);
++    ld_shadow_transition(g.contact_quarter[0], target, pixel);
++
++    /* 3. The mask blurred across by them (into mask 1); the mask, the depth and the response stay readable by
++     * all shaders until the end. */
++    ld_shadow_transition(g.shadow_masks[1], pixel, target);
++    const D3D12_VIEWPORT fullViewport = {0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
++    const D3D12_RECT fullScissor = {0, 0, (LONG)width, (LONG)height};
++    const D3D12_CPU_DESCRIPTOR_HANDLE acrossTarget = rtv_handle(RTV_SHADOW_BASE + 1u);
++    float view = ld_ao_option("LD_CONTACT_VIEW", 0.0f);
++    const float acrossConstants[8] = {0.0f, 0.0f, 0.0f, 0.0f, least * pixelsAcross, most * pixelsAcross, scene->depthOffset, 0.0f};
++    const float downConstants[8] = {colour[0], colour[1], colour[2], colour[3], least * pixelsDown, most * pixelsDown,
++                                    scene->depthOffset, view};
++    sources[0] = SRV_SHADOW_MASK0;
++    sources[1] = SRV_CONTACT_BLOCKERS;
++    sources[2] = scene->depthSlot;
++    sources[4] = scene->responseSlot;
++    g.list->lpVtbl->OMSetRenderTargets(g.list, 1, &acrossTarget, FALSE, NULL);
++    g.list->lpVtbl->RSSetViewports(g.list, 1, &fullViewport);
++    g.list->lpVtbl->RSSetScissorRects(g.list, 1, &fullScissor);
++    *drawn &= ld_shadow_pass_reading(g.contact_pso_across, sources, acrossConstants);
++    ld_shadow_transition(g.shadow_masks[1], target, pixel);
++
++    /* ... then down, and the shadow colour over the scene, alpha = strength x that. */
++    sources[3] = SRV_SHADOW_MASK1;
++    g.list->lpVtbl->OMSetRenderTargets(g.list, 1, &renderTarget, FALSE, NULL);
++    g.list->lpVtbl->RSSetViewports(g.list, 1, viewport);
++    g.list->lpVtbl->RSSetScissorRects(g.list, 1, scissor);
++    *drawn &= ld_shadow_pass_reading(g.contact_pso_down[floatTarget ? 1 : 0], sources, downConstants);
++    ld_dlss_barrier(&barriers[0], g.shadow_masks[0], shaders, pixel);
++    ld_dlss_barrier(&barriers[1], scene->depth, shaders, pixel);
++    ld_dlss_barrier(&barriers[2], scene->response, shaders, target);
++    g.list->lpVtbl->ResourceBarrier(g.list, 3, barriers);
++    g_ld_contact_stats.drawn++;
++    return 1;
++}
++
+ /* Is the current draw the stencil shadow quad (see above), and if so draw
+  * it soft. 1 = drawn here (the caller skips its own draw). */
+-static int ld_soft_shadow_draw(const surface_t* surface, D3D12_CPU_DESCRIPTOR_HANDLE renderTarget,
++static int ld_soft_shadow_draw(const surface_t* surface, u32 depthSlot, D3D12_CPU_DESCRIPTOR_HANDLE renderTarget,
+                                D3D12_CPU_DESCRIPTOR_HANDLE depthStencil, const D3D12_VIEWPORT* viewport,
+                                const D3D12_RECT* scissor, float guestWidth, float guestHeight,
+                                const float viewportTransform[8])
+ {
+-    const LONG softness = InterlockedCompareExchange(&g_ld_shadow_softness, 0, 0);
++    LONG softness = InterlockedCompareExchange(&g_ld_shadow_softness, 0, 0);
+     const int traced = ld_rt_casts_shadows();
+     if (!traced && (softness == 0 || g.shadow_state < 0))
+     {
+@@ -15855,6 +16292,15 @@
+         (state.eq_rgb != 0x8006u && state.eq_rgb != 0u) || state.rt_count > 1u)
+     {
+         return 0;
++    }
++    /* Contact-hardening: every quad uses up the lights of the volumes before it. */
++    float lights[LD_RT_SHADOW_LIGHTS][4];
++    float reach = 0.0f;
++    const u32 lightCount = softness == 3 ? ld_rt_take_shadow_lights(lights, &reach) : 0u;
++    if (softness == 3)
++    {
++        ld_contact_log();
++        g_ld_contact_stats.traced += traced != 0;
+     }
+     if (traced)
+     {
+@@ -15944,10 +16390,14 @@
+     {
+         return 0;                        /* no room for the three tables: the game's own draw */
+     }
++    /* Contact-hardening where rays can tell how far the casters are; softer everywhere else. */
++    ld_rt_contact_scene contactScene;
++    const int contact = softness == 3 &&
++                        ld_contact_wanted(lightCount, depthSlot, surface, targetWidth, targetHeight, &contactScene);
+     /* Host pixels per screen pixel, each way (an AA target is wider). */
+     const float pixelsAcross = viewport->Width / (guestWidth > 0.0f ? guestWidth : 1.0f);
+     const float pixelsDown = viewport->Height / (guestHeight > 0.0f ? guestHeight : 1.0f);
+-    const float tapSpacing = softness == 2 ? 1.0f : 0.5f;
++    const float tapSpacing = softness >= 2 ? 1.0f : 0.5f;
+     const D3D12_CPU_DESCRIPTOR_HANDLE maskTargets[2] = {
+         rtv_handle(RTV_SHADOW_BASE + 0u), rtv_handle(RTV_SHADOW_BASE + 1u)
+     };
+@@ -15966,6 +16416,11 @@
+     drawn &= ld_shadow_pass(g.shadow_pso_mask, SRV_WHITE, noConstants);
+     ld_shadow_transition(g.shadow_masks[0], D3D12_RESOURCE_STATE_RENDER_TARGET,
+                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    if (contact && ld_contact_draw(&contactScene, lights, lightCount, reach, renderTarget, viewport, scissor, targetWidth,
++                                   targetHeight, pixelsAcross, pixelsDown, colour, state.rt_fp16 ? 1 : 0, &drawn))
++    {
++        return drawn;
++    }
+ 
+     /* 2. Blurred across (into mask 1), then down (back into mask 0). */
+     const D3D12_VIEWPORT fullViewport = {0.0f, 0.0f, (float)targetWidth, (float)targetHeight, 0.0f, 1.0f};
+diff --git a/libs/video/rsx_live_draw.h b/libs/video/rsx_live_draw.h
+--- a/libs/video/rsx_live_draw.h
++++ b/libs/video/rsx_live_draw.h
+@@ -186,7 +186,11 @@
+ void rsx_live_draw_set_hud_layout(int mode);
+ void rsx_live_draw_set_hud_edge(int percent);
+ /* Soft shadows: 0 the game's stencil shadow edges, 1 soft, 2 softer (the
+- * shadow quad's stencil test made into a mask and blurred; live). */
++ * shadow quad's stencil test made into a mask and blurred; live), 3
++ * contact-hardening (the edge as wide as rays to the shadow light say: sharp
++ * where a character touches the ground, wider further away; softer where the
++ * ray traced light or ray traced ambient occlusion has no structure of the
++ * scene, as without either of them). */
+ void rsx_live_draw_set_shadow_softness(int level);
+ /* Soft-edged cut-outs: grass, leaves and fences (alpha-tested, nothing
+  * blended) with their edges anti-aliased by coverage instead of cut per
+diff --git a/libs/video/rsx_live_draw_rt.h b/libs/video/rsx_live_draw_rt.h
+--- a/libs/video/rsx_live_draw_rt.h
++++ b/libs/video/rsx_live_draw_rt.h
+@@ -159,6 +159,7 @@
+     float clipToWorld[3][4];
+     double back[4][4];                /* the same, in double */
+     float transform[8];               /* the viewport transform, with the jitter */
++    float depthToDistance[2];         /* rsx_rtgi_frame.depthToDistance of the last run */
+     float lastEye[3];
+     float lastAhead[3];
+     int lastEyeValid;
+@@ -2055,7 +2056,8 @@
+     const int reversed = ((rsx_dsp_reg(&g.rsx, M_CULL_FACE) == 0x0404u) != (rsx_dsp_reg(&g.rsx, M_FRONT_FACE) == 0x0900u));
+     const u32 flags = (cull ? 0u : RSX_RTGI_TWO_SIDED) | (entry->rt_holes ? RSX_RTGI_HOLES : 0u) |
+                       (blend ? RSX_RTGI_BLENDED : 0u) | (cull && reversed ? RSX_RTGI_REVERSED : 0u) |
+-                      (entry->rt_flat && entry->rt_holes ? RSX_RTGI_LEAVES : 0u);
++                      (entry->rt_flat && entry->rt_holes ? RSX_RTGI_LEAVES : 0u) |
++                      (entry->rt_kind == RSX_RTGI_PERSON ? RSX_RTGI_PEOPLE : 0u);
+ 
+     int skinned = 1;
+     const u32(*rows)[4] = ld_rt_rows(&skinned);
+@@ -2569,6 +2571,7 @@
+     const float along = (rows[2][0] * rows[3][0] + rows[2][1] * rows[3][1] + rows[2][2] * rows[3][2]) / square;
+     frame.depthToDistance[0] = along * rt->transform[2] + rt->transform[6];
+     frame.depthToDistance[1] = (rows[2][3] - along * rows[3][3]) * rt->transform[2];
++    memcpy(rt->depthToDistance, frame.depthToDistance, sizeof(rt->depthToDistance));
+     memcpy(frame.ambient, rt->ambientNow, sizeof(frame.ambient));
+     frame.view = (u32)ld_ao_option("LD_RTGI_VIEW", 0.0f);
+     frame.turn = ld_surface_dlss_sized(scene) ? g_ld_dlss.jitterPhase : 0u;      /* DLSS gathers the frames */
+@@ -2755,6 +2758,230 @@
+     return ld_rt_on() && rt->shadows && rt->outcome == LD_AO_APPLIED && rt->frame == g_ld_frames;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * Contact-hardening shadows (ld_contact_draw, rsx_live_draw.c)
++ * -----------------------------------------------------------------------*/
++
++/* The lights the game's stencil shadows are cast from: c467 at the draws of its
++ * shadow volumes. Their program works out to_light = c467.xyz - place * c467.w
++ * in the world it shows with c256-c259, and draws the volumes out to c466.x.
++ * One direction a scene, the same for everybody, wherever it was looked at; a
++ * few are kept in case. The shadow quad uses them up. */
++#define LD_RT_SHADOW_LIGHTS 4u
++static struct {
++    u32 frame;                        /* g_ld_frames of the ones below */
++    u32 count;
++    float light[LD_RT_SHADOW_LIGHTS][4];
++    u32 rows[LD_RT_SHADOW_LIGHTS][4][4];          /* what its world is shown with */
++    int hasRows[LD_RT_SHADOW_LIGHTS];
++    float reach;                      /* the furthest a volume goes */
++    /* For the [shadow] contact log lines. */
++    u32 dropped;                      /* more lights than there is room for */
++    u32 moved;                        /* in another world than the rays' camera's: moved into it */
++    float last[4];                    /* the first light of the last quad, in the rays' world */
++    float lastReach;
++    u32 lastCount;
++    u32 keptPeople;                   /* pieces of people among what is kept */
++} g_ld_rt_shadow_lights;
++
++/* INCR, DECR, INCR_WRAP, DECR_WRAP: what a shadow volume does to the stencil. */
++static int ld_rt_stencil_counts(u32 operation)
++{
++    return operation == 0x1E02u || operation == 0x1E03u || operation == 0x8507u || operation == 0x8508u;
++}
++
++static int ld_rt_same_light(const float one[4], const float other[4])
++{
++    for (u32 index = 0; index < 4; index++)
++    {
++        if (!(fabsf(one[index] - other[index]) <= 1.0e-3f * (1.0f + fabsf(one[index]))))
++        {
++            return 0;
++        }
++    }
++    return 1;
++}
++
++/* Before every draw, ld_repeat_draw's as well: one of the game's shadow volumes
++ * (two-sided stencil that counts, no colour, depth tested and not written) keeps
++ * the light it is cast from. Only for contact-hardening. */
++static void ld_rt_note_shadow_volume(void)
++{
++    if (!ld_rt_on() || InterlockedCompareExchange(&g_ld_shadow_softness, 0, 0) != 3 ||
++        !(rsx_dsp_reg(&g.rsx, M_STENCIL_TEST_ENABLE) & 1u) || !(rsx_dsp_reg(&g.rsx, M_TWO_SIDED_STENCIL) & 1u) ||
++        rsx_dsp_reg(&g.rsx, M_COLOR_MASK) != 0u || (rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u) ||
++        !(rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u))
++    {
++        return;
++    }
++    if (!ld_rt_stencil_counts(rsx_dsp_reg(&g.rsx, M_STENCIL_OP_ZPASS)) &&
++        !ld_rt_stencil_counts(rsx_dsp_reg(&g.rsx, M_STENCIL_OP_ZFAIL)) &&
++        !ld_rt_stencil_counts(rsx_dsp_reg(&g.rsx, M_BACK_STENCIL_OP_ZPASS)) &&
++        !ld_rt_stencil_counts(rsx_dsp_reg(&g.rsx, M_BACK_STENCIL_OP_ZFAIL)))
++    {
++        return;
++    }
++    float light[4];
++    float extrusion[4];
++    memcpy(light, g.rsx.constants[467], sizeof(light));
++    memcpy(extrusion, g.rsx.constants[466], sizeof(extrusion));
++    for (u32 index = 0; index < 4; index++)
++    {
++        if (!(fabsf(light[index]) < 1.0e30f))
++        {
++            return;
++        }
++    }
++    if (light[0] == 0.0f && light[1] == 0.0f && light[2] == 0.0f)
++    {
++        return;
++    }
++    if (g_ld_rt_shadow_lights.frame != g_ld_frames)
++    {
++        g_ld_rt_shadow_lights.frame = g_ld_frames;
++        g_ld_rt_shadow_lights.count = 0;
++        g_ld_rt_shadow_lights.reach = 0.0f;
++    }
++    if (fabsf(extrusion[0]) < 1.0e30f && extrusion[0] > g_ld_rt_shadow_lights.reach)
++    {
++        g_ld_rt_shadow_lights.reach = extrusion[0];
++    }
++    int skinned = 0;
++    const u32(*rows)[4] = ld_rt_rows(&skinned);
++    for (u32 index = 0; index < g_ld_rt_shadow_lights.count; index++)
++    {
++        if (g_ld_rt_shadow_lights.hasRows[index] == (rows != NULL) &&
++            (!rows || ld_rt_same_camera((const u32(*)[4])g_ld_rt_shadow_lights.rows[index], rows)) &&
++            ld_rt_same_light(g_ld_rt_shadow_lights.light[index], light))
++        {
++            return;
++        }
++    }
++    if (g_ld_rt_shadow_lights.count == LD_RT_SHADOW_LIGHTS)
++    {
++        g_ld_rt_shadow_lights.dropped++;
++        return;
++    }
++    const u32 index = g_ld_rt_shadow_lights.count++;
++    memcpy(g_ld_rt_shadow_lights.light[index], light, sizeof(light));
++    g_ld_rt_shadow_lights.hasRows[index] = rows != NULL;
++    if (rows)
++    {
++        memcpy(g_ld_rt_shadow_lights.rows[index], rows, sizeof(g_ld_rt_shadow_lights.rows[index]));
++    }
++}
++
++/* The lights kept since the last shadow quad of this frame, in the rays' world,
++ * and how far their volumes reach; the list is empty after it. */
++static u32 ld_rt_take_shadow_lights(float lights[LD_RT_SHADOW_LIGHTS][4], float* reach)
++{
++    ld_rt_state* rt = &g_ld_rt;
++    const u32 count = g_ld_rt_shadow_lights.frame == g_ld_frames ? g_ld_rt_shadow_lights.count : 0u;
++    *reach = g_ld_rt_shadow_lights.reach;
++    g_ld_rt_shadow_lights.count = 0;
++    g_ld_rt_shadow_lights.reach = 0.0f;
++    const int camera = count && ld_rt_camera();
++    for (u32 index = 0; index < count; index++)
++    {
++        const float* light = g_ld_rt_shadow_lights.light[index];
++        memcpy(lights[index], light, sizeof(lights[index]));
++        if (camera && g_ld_rt_shadow_lights.hasRows[index] &&
++            !ld_rt_same_camera((const u32(*)[4])g_ld_rt_shadow_lights.rows[index],
++                               (const u32(*)[4])rt->cameras[rt->cameraNow]))
++        {
++            /* A place moves with all of the placement, a direction (w = 0) only turns. */
++            float placement[3][4];
++            ld_rt_placement((const u32(*)[4])g_ld_rt_shadow_lights.rows[index], placement);
++            for (u32 row = 0; row < 3; row++)
++            {
++                lights[index][row] = placement[row][0] * light[0] + placement[row][1] * light[1] +
++                                     placement[row][2] * light[2] + placement[row][3] * light[3];
++            }
++            g_ld_rt_shadow_lights.moved++;
++        }
++    }
++    if (count)
++    {
++        memcpy(g_ld_rt_shadow_lights.last, lights[0], sizeof(g_ld_rt_shadow_lights.last));
++        g_ld_rt_shadow_lights.lastReach = *reach;
++        g_ld_rt_shadow_lights.lastCount = count;
++    }
++    return count;
++}
++
++/* What the passes of contact-hardening read of the scene the rays know. */
++typedef struct {
++    float depthOffset;                /* rsx_rtgi_frame.depthToDistance[0] of its run */
++    u32 depthSlot;                    /* the depth snapshot's SRV; PIXEL_SHADER_RESOURCE */
++    u32 responseSlot;                 /* the response's SRV; RENDER_TARGET */
++    ID3D12Resource* depth;
++    ID3D12Resource* response;
++} ld_rt_contact_scene;
++
++/* Whether rays can tell how far away what casts the shadows drawn into
++ * `surface` (width x height, depth buffer `depthSlot`) is: 0 yes, and what
++ * there is to read; 1 the structure is not of that scene, or there is none; 2
++ * the picture is not the one the rays know; 3 its depth cannot be read. */
++static u32 ld_rt_contact_ready(u32 depthSlot, const surface_t* surface, u32 width, u32 height, ld_rt_contact_scene* scene)
++{
++    const ld_rt_state* rt = &g_ld_rt;
++    if (!depthSlot || !ld_rt_stands(depthSlot))
++    {
++        return 1;
++    }
++    const ld_rt_images* images = &rt->images[rt->images_at];
++    if (!rt->surface || &g.surfaces[rt->surface - 1u] != surface || images->width != width || images->height != height ||
++        !images->response)
++    {
++        return 2;
++    }
++    const zdepth_t* depth = &g.zdepths[depthSlot - 1u];
++    if (!depth->snapshot || !depth->snapshot_valid || depth->snapshot_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
++    {
++        return 3;
++    }
++    scene->depthOffset = rt->depthToDistance[0];
++    scene->depthSlot = SRV_ZDEPTH_BASE + depthSlot - 1u;
++    scene->responseSlot = SRV_RT_RESPONSE + rt->images_at;
++    scene->depth = depth->snapshot;
++    scene->response = images->response;
++    return 0;
++}
++
++/* The rays of contact-hardening into `blockers` (rsx_rtgi_contact_shadows), for
++ * the scene ld_rt_contact_ready said yes to: `marks`, its depth and its response
++ * readable by compute shaders, `blockers` in UNORDERED_ACCESS. Changes the
++ * list's descriptor heaps and compute state. 1: they are sent. */
++static int ld_rt_contact(float lights[LD_RT_SHADOW_LIGHTS][4], u32 count, float reach, ID3D12Resource* marks,
++                         ID3D12Resource* blockers)
++{
++    const ld_rt_state* rt = &g_ld_rt;
++    const ld_rt_images* images = &rt->images[rt->images_at];
++    rsx_rtgi_contact contact;
++    memset(&contact, 0, sizeof(contact));
++    contact.list = g.list;
++    contact.width = images->width;
++    contact.height = images->height;
++    contact.lightCount = count < LD_RT_SHADOW_LIGHTS ? count : LD_RT_SHADOW_LIGHTS;
++    memcpy(contact.lights, lights, contact.lightCount * sizeof(lights[0]));
++    contact.reach = reach > 0.0f && reach < 200.0f ? reach : 200.0f;  /* as rsx_rtgi_frame.sunReach at most */
++    contact.discRadius = 0.03f;       /* as rsx_rtgi_frame.sunWidth */
++    contact.rayStart = 0.05f;
++    /* People move, so they are not kept; but if one is, the rays go through what is kept as well. */
++    u32 keptPeople = 0;
++    for (u32 index = 0; index < rt->keptCount; index++)
++    {
++        keptPeople += (rt->kept[index].flags & RSX_RTGI_PEOPLE) != 0u;
++    }
++    g_ld_rt_shadow_lights.keptPeople = keptPeople;
++    contact.instances = RSX_RTGI_MOVING_INSTANCE | (keptPeople ? RSX_RTGI_KEPT_INSTANCE : 0u);
++    contact.depth = g.zdepths[rt->depthSlot - 1u].snapshot;
++    contact.marks = marks;
++    contact.response = images->response;
++    contact.blockers = blockers;
++    return contact.lightCount && rsx_rtgi_contact_shadows(&contact);
++}
++
+ /* The viewport transform of the scene's draws, with the jitter. */
+ static void ld_rt_follow_draw(const float transform[8])
+ {
+diff --git a/libs/video/rsx_rtgi.cpp b/libs/video/rsx_rtgi.cpp
+--- a/libs/video/rsx_rtgi.cpp
++++ b/libs/video/rsx_rtgi.cpp
+@@ -22,6 +22,7 @@
+ #include "rtgi_cells.h"
+ #include "rtgi_classify.h"
+ #include "rtgi_classify_reset.h"
++#include "rtgi_contact.h"
+ #include "rtgi_light.h"
+ #include "rtgi_occlude.h"
+ #include "rtgi_reduce.h"
+@@ -57,7 +58,7 @@
+     constexpr UINT kCells = kPictures + 3;
+     constexpr UINT kRunFirst = kCells + 2;
+     constexpr UINT kLightDescriptors = 8;       /* depth, scene, response, normals, sunlight, output, own, noise */
+-    constexpr UINT kRunDescriptors = 2 * kLightDescriptors;     /* ... and as many for the occlusion */
++    constexpr UINT kRunDescriptors = 3 * kLightDescriptors;     /* ... and as many for the occlusion and for the contact */
+     constexpr UINT kDescriptors = kRunFirst + kBanks * kRunsPerBank * kRunDescriptors;
+ 
+     /* RTXGI's packed volume: the bits that say which planes of probes have
+@@ -122,6 +123,7 @@
+         ComPtr<ID3D12PipelineState> trace;
+         ComPtr<ID3D12PipelineState> light;
+         ComPtr<ID3D12PipelineState> occlude;
++        ComPtr<ID3D12PipelineState> contact;
+         ComPtr<ID3D12Resource> corners;
+         ComPtr<ID3D12Resource> pictures[3];
+         ComPtr<ID3D12Resource> cellsAround;         /* NON_PIXEL_SHADER_RESOURCE at rest */
+@@ -152,6 +154,10 @@
+         bool stands = false;                /* its structure */
+         uint32_t lastRun = 0;               /* ... its number in its bank */
+         D3D12_GPU_VIRTUAL_ADDRESS lastUpload = 0;
++        /* What the last contact pass's descriptors were written for: another pass of the same run may write
++         * them only as they are, as the card reads them when it gets there. */
++        uint32_t contactRun = ~0u;
++        ID3D12Resource* contactInputs[4] = {};
+         uint32_t timesRead = 0;
+         bool started = false;
+     };
+@@ -238,7 +244,7 @@
+         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+         parameters[1].Constants.ShaderRegister = 1;
+-        parameters[1].Constants.Num32BitValues = 5;     /* RtgiCells, RtgiPass or Occlusion */
++        parameters[1].Constants.Num32BitValues = 21;    /* RtgiCells, RtgiPass, Occlusion or Contact */
+         for (UINT index = 0; index < 4; index++)        /* t0-t3: structure, volumes, pieces, corners */
+         {
+             parameters[2 + index].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+@@ -665,6 +671,9 @@
+         rsx_rtgi_stop();
+         return explain(reason, reasonSize, "its shaders could not be set up");
+     }
++    /* Contact-hardening shadows are optional: without their pass they look like Softer, and the light and the
++     * occlusion work as before. */
++    state->contact = makePipeline(g_rtgi_contact, sizeof(g_rtgi_contact));
+     D3D12_QUERY_HEAP_DESC queries = {};
+     queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+     queries.Count = 8 * kBanks;
+@@ -795,7 +804,7 @@
+         instances[index].Transform[1][1] = 1.0f;
+         instances[index].Transform[2][2] = 1.0f;
+         instances[index].InstanceID = index;
+-        instances[index].InstanceMask = 0xFF;
++        instances[index].InstanceMask = index ? RSX_RTGI_MOVING_INSTANCE : RSX_RTGI_KEPT_INSTANCE;
+     }
+     instances[0].AccelerationStructure =
+         state->keptBuilt && frame->keptCount ? state->kept.buffer->GetGPUVirtualAddress() : 0;
+@@ -1033,6 +1042,68 @@
+     return 1;
+ }
+ 
++extern "C" int rsx_rtgi_contact_shadows(const rsx_rtgi_contact* contact)
++{
++    if (!state || !state->stands || !state->contact || !contact->lightCount || !contact->width || !contact->height)
++    {
++        return 0;
++    }
++    /* Its own block of descriptors: the occlusion's are read from the same run. */
++    ID3D12Resource* const inputs[4] = {contact->depth, contact->marks, contact->response, contact->blockers};
++    if (state->contactRun == state->runs && std::memcmp(state->contactInputs, inputs, sizeof(inputs)) != 0)
++    {
++        return 0;
++    }
++    state->contactRun = state->runs;
++    std::memcpy(state->contactInputs, inputs, sizeof(inputs));
++    ID3D12GraphicsCommandList* list = contact->list;
++    const UINT at =
++        kRunFirst + (state->lastBank * kRunsPerBank + state->lastRun) * kRunDescriptors + 2 * kLightDescriptors;
++    D3D12_SHADER_RESOURCE_VIEW_DESC none = {};
++    none.Format = DXGI_FORMAT_R32_FLOAT;
++    none.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++    none.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    none.Texture2D.MipLevels = 1;
++    for (UINT index = 0; index < 5; index++)
++    {
++        ID3D12Resource* input = index < 3 ? inputs[index] : nullptr;
++        state->device->CreateShaderResourceView(input, input ? nullptr : &none, descriptor(at + index));
++    }
++    D3D12_UNORDERED_ACCESS_VIEW_DESC nowhere = {};
++    nowhere.Format = DXGI_FORMAT_R32_FLOAT;
++    nowhere.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
++    state->device->CreateUnorderedAccessView(contact->blockers, nullptr, nullptr, descriptor(at + 5));
++    state->device->CreateUnorderedAccessView(nullptr, nullptr, &nowhere, descriptor(at + 6));
++    state->device->CreateUnorderedAccessView(nullptr, nullptr, &nowhere, descriptor(at + 7));
++    ID3D12DescriptorHeap* heaps[] = {state->heap.Get()};
++    list->SetDescriptorHeaps(1, heaps);
++    list->SetComputeRootSignature(state->signature.Get());
++    list->SetPipelineState(state->contact.Get());
++    list->SetComputeRootConstantBufferView(0, state->lastUpload);
++    struct
++    {
++        float lights[4][4];
++        uint32_t lightCount;
++        float reach, discRadius, rayStart;
++        uint32_t instances;
++    } pass = {};
++    std::memcpy(pass.lights, contact->lights, sizeof(pass.lights));
++    pass.lightCount = std::min(contact->lightCount, 4u);
++    pass.reach = contact->reach;
++    pass.discRadius = contact->discRadius;
++    pass.rayStart = contact->rayStart;
++    pass.instances = contact->instances;
++    static_assert(sizeof(pass) == 21 * 4, "the root constants of the contact pass");
++    list->SetComputeRoot32BitConstants(1, 21, &pass, 0);
++    list->SetComputeRootShaderResourceView(2, state->top.buffer->GetGPUVirtualAddress());
++    list->SetComputeRootShaderResourceView(4, state->lastUpload + kUploadPieces);
++    list->SetComputeRootShaderResourceView(5, state->corners->GetGPUVirtualAddress());
++    list->SetComputeRootDescriptorTable(6, table(0));
++    list->SetComputeRootDescriptorTable(8, table(at));
++    list->Dispatch(((contact->width + 3) / 4 + 7) / 8, ((contact->height + 3) / 4 + 7) / 8, 1);
++    return 1;
++}
++
+ extern "C" void rsx_rtgi_clock(uint64_t ticksPerSecond)
+ {
+     if (state)
+@@ -1097,6 +1168,7 @@
+ extern "C" struct ID3D12Resource* rsx_rtgi_picture(uint32_t) { return nullptr; }
+ extern "C" int rsx_rtgi_run(const rsx_rtgi_frame*) { return 0; }
+ extern "C" int rsx_rtgi_occlude(const rsx_rtgi_occlusion*) { return 0; }
++extern "C" int rsx_rtgi_contact_shadows(const rsx_rtgi_contact*) { return 0; }
+ extern "C" void rsx_rtgi_clock(uint64_t) {}
+ extern "C" void rsx_rtgi_times(float milliseconds[RSX_RTGI_TIMES])
+ {
+diff --git a/libs/video/rsx_rtgi.h b/libs/video/rsx_rtgi.h
+--- a/libs/video/rsx_rtgi.h
++++ b/libs/video/rsx_rtgi.h
+@@ -43,8 +43,15 @@
+     RSX_RTGI_HOLES = 2,             /* it covers as much as its cells' alpha says */
+     RSX_RTGI_BLENDED = 4,           /* the same */
+     RSX_RTGI_REVERSED = 8,          /* its corners go round the other way */
+-    RSX_RTGI_LEAVES = 16            /* plants: some of the light gets through them */
++    RSX_RTGI_LEAVES = 16,           /* plants: some of the light gets through them */
++    RSX_RTGI_PEOPLE = 32            /* one of the people: the rays of rsx_rtgi_contact_shadows meet only these */
+ };
++
++/* The instances' masks: what stands still and is kept, and what is filled anew
++ * every frame (people always are: they move). The light and the occlusion trace
++ * through both. */
++#define RSX_RTGI_KEPT_INSTANCE 1u
++#define RSX_RTGI_MOVING_INSTANCE 2u
+ 
+ /* Some triangles that belong together: `count` cells from `first`. */
+ typedef struct rsx_rtgi_piece
+@@ -153,6 +160,33 @@
+ } rsx_rtgi_occlusion;
+ int rsx_rtgi_occlude(const rsx_rtgi_occlusion* occlusion);
+ 
++/* How far away what casts the game's stencil shadows is (rsx_rtgi_contact.hlsl):
++ * rays through the structure of the last run, which has to be in the same frame
++ * and scene, from the shadow toward its light, that meet nothing but people.
++ * For each block of 4 x 4 pixels of the scene one ray, from its shadowed pixel
++ * nearest the middle; it writes how wide the shadow's edge is there, as the
++ * traced sun's (sunLost, rsx_rtgi_light.hlsl): the sigma of a Gaussian across and
++ * down, in the scene's texels (0: nobody was met), and how much of the block is
++ * in the shadow. All pictures in NON_PIXEL_SHADER_RESOURCE but `blockers`:
++ * UNORDERED_ACCESS. Leaves the list's descriptor heaps and compute state
++ * changed; 0: nothing was done. */
++typedef struct rsx_rtgi_contact
++{
++    struct ID3D12GraphicsCommandList* list;
++    uint32_t width, height;         /* of the scene, in texels: the last run's */
++    float lights[4][4];             /* xyz - place * w points to a light, in the rays' world */
++    uint32_t lightCount;
++    float reach;                    /* nothing further away casts a shadow */
++    float discRadius;               /* the light's disc, one unit away (as rsx_rtgi_frame.sunWidth) */
++    float rayStart;                 /* the rays' TMin */
++    uint32_t instances;             /* the masks of the instances the rays go through */
++    struct ID3D12Resource* depth;   /* R32_FLOAT, as the light gets it */
++    struct ID3D12Resource* marks;   /* R8_UNORM: 1 where the game's shadow falls */
++    struct ID3D12Resource* response; /* the scene's response (rsx_rtgi_frame.response): its alpha tells people */
++    struct ID3D12Resource* blockers; /* R16G16B16A16_FLOAT, (width + 3) / 4 x (height + 3) / 4 */
++} rsx_rtgi_contact;
++int rsx_rtgi_contact_shadows(const rsx_rtgi_contact* contact);
++
+ /* How long the steps take on the card in a frame, in ms: the structure,
+  * the rays, the probes, the scene, the occlusion; the mean since the last call.
+  * Needs the queue's timestamp frequency. */
+diff --git a/libs/video/rsx_rtgi_contact.hlsl b/libs/video/rsx_rtgi_contact.hlsl
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_rtgi_contact.hlsl
+@@ -0,0 +1,166 @@
++/* Contact-hardening for the game's stencil shadows: how far away what casts
++ * them is. A part of the shadow quad's passes in rsx_live_draw.c
++ * (ld_contact_draw), which blur the game's hard shadow by what this finds.
++ *
++ * The game's shadows of people are volumes in the stencil, and one quad darkens
++ * where they are. Their edges are as sharp at the feet as at the head's shadow
++ * far away. A light that is a disc, as the traced sun (sunLost,
++ * rsx_rtgi_light.hlsl), makes an edge that is wider the further away what casts
++ * it is. So from every block of 4 x 4 pixels one ray goes toward the game's
++ * shadow light, from the shadowed pixel nearest the middle; it meets nothing but
++ * people (RSX_RTGI_PEOPLE), and the nearest one it meets says how wide the edge
++ * is there: a Gaussian with the disc's second moment, sigma = radius / 2 x the
++ * distance, in the scene's texels across and down by what one texel covers of
++ * the surface there. 0 when nobody was met: the low shapes of the volumes do not
++ * match the people's own everywhere. */
++#include "rsx_rtgi_rays.hlsli"
++
++cbuffer Contact : register(b1)
++{
++    float4 lights[4];               /* xyz - place * w points to a light, in the rays' world */
++    uint lightCount;
++    float reach;                    /* nothing further away casts a shadow */
++    float discRadius;               /* the light's disc, one unit away */
++    float rayStart;                 /* the rays' TMin */
++    uint instances;                 /* the masks of the instances to go through */
++};
++Texture2D<float> sceneDepth : register(t16);
++Texture2D<float> marks : register(t17);             /* 1: the game's shadow falls there */
++Texture2D<float4> response : register(t18);         /* a: what kind of thing a pixel is (rsx_rtgi.h) */
++RWTexture2D<float4> blockers : register(u1);        /* sigma across and down (0: nobody met), the shadow's share, 0 */
++
++bool someone(uint2 pixel)
++{
++    return round(response[pixel].a * 3.0) == 2.0;
++}
++
++/* How far away the nearest of the people is along the way; -1: nobody there. */
++float personAt(float3 from, float3 direction, float most)
++{
++    RayDesc ray;
++    ray.Origin = from;
++    ray.Direction = direction;
++    ray.TMin = rayStart;
++    ray.TMax = most;
++    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
++    query.TraceRayInline(structure, RAY_FLAG_NONE, instances, ray);
++    while (query.Proceed())
++    {
++        const uint4 piece = pieces[query.CandidateInstanceID() * MAX_PIECES + query.CandidateGeometryIndex()];
++        /* Hair and cloth with holes count where they are mostly there. */
++        if ((piece.y & PEOPLE) != 0u &&
++            ((piece.y & (HOLES | BLENDED)) == 0u ||
++             density(piece.y, piece.x + query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()) > 0.5))
++        {
++            query.CommitNonOpaqueTriangleHit();     /* TMax becomes this: the nearest is kept */
++        }
++    }
++    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : -1.0;
++}
++
++/* What one texel covers of the surface along `axis`, in units of the world: to
++ * the neighbour nearer in depth, as flatOf does (rsx_rtgi_light.hlsl). */
++float stepAlong(uint2 pixel, int2 axis, float depth, float3 place)
++{
++    const int2 last = (int2)size - 1;
++    const int2 before = (int2)pixel - axis;
++    const int2 after = (int2)pixel + axis;
++    /* Never a person's own pixel: beside a foot that would be the foot, and the step
++     * across the ground would come out as nothing (a width without end). */
++    const float depthBefore = all(before >= 0) && !someone((uint2)before) ? sceneDepth[(uint2)before] : 1.0e6;
++    const float depthAfter = all(after <= last) && !someone((uint2)after) ? sceneDepth[(uint2)after] : 1.0e6;
++    if (depthBefore >= 1.0 && depthAfter >= 1.0)
++    {
++        return 1.0e6;                               /* no ground beside it: the narrowest edge */
++    }
++    const bool takeBefore = abs(depthBefore - depth) < abs(depthAfter - depth);
++    const int2 other = takeBefore ? before : after;
++    const float otherDepth = takeBefore ? depthBefore : depthAfter;
++    return length(placeOf((uint2)other, otherDepth < 1.0 ? otherDepth : depth) - place);
++}
++
++/* Where the ray met nobody, the low shape of the volume was wider than the person
++ * (it is, around the feet): the shadow there is at the person's own foot. So the
++ * nearest of the people's own pixels around, within `near` units of the world,
++ * says how far away what casts it is; -1: nobody that close. */
++float nearPerson(uint2 pixel, float depth, float3 place, float near)
++{
++    const float texel = max(stepAlong(pixel, int2(1, 0), depth, place), 1.0e-4);
++    const float radius = clamp(near / texel, 2.0, 96.0);
++    const int2 last = (int2)size - 1;
++    float best = 1.0e9;
++    [loop] for (uint ring = 1u; ring <= 4u; ring++)
++    {
++        [loop] for (uint step = 0u; step < 12u; step++)
++        {
++            const float angle = (step + 0.5 * (ring & 1u)) * 0.5235988;
++            const int2 at = clamp((int2)pixel + (int2)round(radius * 0.25 * ring * float2(cos(angle), sin(angle))), int2(0, 0), last);
++            if (someone((uint2)at))
++            {
++                const float atDepth = sceneDepth[(uint2)at];
++                if (atDepth < 1.0)
++                {
++                    best = min(best, length(placeOf((uint2)at, atDepth) - place));
++                }
++            }
++        }
++    }
++    return best < near ? best : -1.0;
++}
++
++[numthreads(8, 8, 1)]
++void main(uint3 id : SV_DispatchThreadID)
++{
++    const uint2 block = id.xy;
++    if (any(block >= ((uint2)size + 3u) / 4u))
++    {
++        return;
++    }
++    /* The block's shadowed pixels, but people's own: their shadow stays the game's. */
++    uint shadowed = 0;
++    uint2 chosen = 0;
++    float best = 1.0e9;
++    [unroll] for (uint index = 0; index < 16u; index++)
++    {
++        const uint2 pixel = block * 4u + uint2(index & 3u, index >> 2u);
++        if (all(pixel < (uint2)size) && marks[pixel] > 0.75 && !someone(pixel))
++        {
++            shadowed++;
++            const float2 off = float2(index & 3u, index >> 2u) - 1.5;
++            if (dot(off, off) < best)
++            {
++                best = dot(off, off);
++                chosen = pixel;
++            }
++        }
++    }
++    float4 result = float4(0.0, 0.0, (float)shadowed / 16.0, 0.0);
++    const float depth = shadowed > 0u ? sceneDepth[chosen] : 1.0;
++    if (depth < 1.0)
++    {
++        const float3 place = placeOf(chosen, depth);
++        float found = -1.0;
++        for (uint light = 0; light < min(lightCount, 4u); light++)
++        {
++            const float3 toward = lights[light].xyz - place * lights[light].w;
++            const float far2 = dot(toward, toward);
++            if (far2 > 1.0e-8)
++            {
++                const float most = lights[light].w > 0.0 ? min(reach, sqrt(far2)) : reach;
++                const float at = personAt(place, toward * rsqrt(far2), most);
++                found = at >= 0.0 && (found < 0.0 || at < found) ? at : found;
++            }
++        }
++        if (found < 0.0)
++        {
++            found = nearPerson(chosen, depth, place, 3.0);     /* 3 units: 30 cm */
++        }
++        if (found >= 0.0)
++        {
++            const float sigma = 0.5 * discRadius * found;     /* a disc's edge as a Gaussian: sigma = radius / 2 */
++            result.xy = max(sigma / max(float2(stepAlong(chosen, int2(1, 0), depth, place),
++                                               stepAlong(chosen, int2(0, 1), depth, place)), 1.0e-6), 1.0e-3);
++        }
++    }
++    blockers[block] = result;
++}
+diff --git a/libs/video/rsx_rtgi_rays.hlsli b/libs/video/rsx_rtgi_rays.hlsli
+--- a/libs/video/rsx_rtgi_rays.hlsli
++++ b/libs/video/rsx_rtgi_rays.hlsli
+@@ -9,6 +9,7 @@
+ #define BLENDED 4u
+ #define REVERSED 8u
+ #define LEAVES 16u
++#define PEOPLE 32u
+ /* People have a light of their own that comes from somewhere else than the
+  * sun: their own body does not stand in its way, only what is this far from it. */
+ #define ITSELF 12.0
