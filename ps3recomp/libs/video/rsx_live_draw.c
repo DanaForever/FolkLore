@@ -7100,7 +7100,7 @@ static ID3DBlob* shader_disk_cache_load(
 
     FILE* file = fopen(path, "rb");
     if (!file) {
-        const u64 value = ++g_ld_shader_disk_misses[stage_index];
+        const u64 value = (u64)InterlockedIncrement64((volatile LONG64*)&g_ld_shader_disk_misses[stage_index]);
         shader_disk_cache_progress(value);
         return NULL;
     }
@@ -7134,13 +7134,13 @@ static ID3DBlob* shader_disk_cache_load(
         if (blob)
             blob->lpVtbl->Release(blob);
         DeleteFileA(path);
-        g_ld_shader_disk_rejects++;
-        const u64 value = ++g_ld_shader_disk_misses[stage_index];
+        InterlockedIncrement64((volatile LONG64*)&g_ld_shader_disk_rejects);
+        const u64 value = (u64)InterlockedIncrement64((volatile LONG64*)&g_ld_shader_disk_misses[stage_index]);
         shader_disk_cache_progress(value);
         return NULL;
     }
 
-    const u64 value = ++g_ld_shader_disk_hits[stage_index];
+    const u64 value = (u64)InterlockedIncrement64((volatile LONG64*)&g_ld_shader_disk_hits[stage_index]);
     shader_disk_cache_progress(value);
     return blob;
 }
@@ -7159,8 +7159,8 @@ static void shader_disk_cache_store(
     if (!shader_disk_cache_path(path, stage, hash, source_length))
         return;
     const int temporary_length = snprintf(
-        temporary, sizeof(temporary), "%s.tmp.%lu", path,
-        (unsigned long)GetCurrentProcessId());
+        temporary, sizeof(temporary), "%s.tmp.%lu.%lu", path,
+        (unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId());
     if (temporary_length <= 0 || temporary_length >= sizeof(temporary))
         return;
 
@@ -7190,7 +7190,7 @@ static void shader_disk_cache_store(
     }
 
     const u32 stage_index = shader_disk_cache_stage_index(stage);
-    const u64 value = ++g_ld_shader_disk_writes[stage_index];
+    const u64 value = (u64)InterlockedIncrement64((volatile LONG64*)&g_ld_shader_disk_writes[stage_index]);
     shader_disk_cache_progress(value);
 }
 
@@ -7293,6 +7293,12 @@ static shader_blob_insert_result shader_blob_cache_insert(
 {
     if (!blob)
         return SHADER_BLOB_INSERT_SKIPPED;
+    for (u32 i = 0; i < cache->count; i++) {     /* another thread may have been quicker */
+        const shader_blob_t* there = &cache->entries[i];
+        if (there->hash == hash && there->source_length == source_length &&
+            memcmp(there->source, source, source_length) == 0)
+            return SHADER_BLOB_INSERT_SKIPPED;
+    }
     if (cache->count >= MAX_SHADER_BLOBS)
         return SHADER_BLOB_INSERT_FULL;
     char* source_copy = (char*)malloc((size_t)source_length + 1u);
@@ -7628,11 +7634,15 @@ static void ld_keep_failed_texts(const char* vertexText, u64 vertexHash, const c
 static void ld_rt_apply_mirror(D3D12_GRAPHICS_PIPELINE_STATE_DESC* description);
 static void ld_rt_apply_targets(D3D12_GRAPHICS_PIPELINE_STATE_DESC* description,
                                 const render_state_t* state);   /* rsx_live_draw_rt.h */
+#include "rsx_live_draw_known.h"
+/* `there` is called as soon as the pipeline is made, before the files for the next session are written. */
 static ID3D12PipelineState* build_pso(
     const char* vs_hlsl, const char* ps_hlsl, const render_state_t* rs,
-    const rsx_vertex_layout_plan* masked_layout, int packed_offsets)
+    const rsx_vertex_layout_plan* masked_layout, int packed_offsets,
+    ld_pso_there there, void* whose)
 {
     ID3DBlob *vs = NULL, *ps = NULL, *err = NULL;
+    int vs_new = 0, ps_new = 0;
     static u32 compile_fail_logs = 0;
     static u32 create_fail_logs = 0;
     const u32 vs_length = (u32)strlen(vs_hlsl);
@@ -7654,7 +7664,8 @@ static ID3D12PipelineState* build_pso(
     int vs_post_boundary_hit = 0;
     int vs_hash_seen = 0;
     /* build_pso also runs on the background compile workers (ld_pso_job):
-     * the blob caches and the disk cache are shared, the compiler is not. */
+     * the blob caches are shared, the compiler is not. The files are read and
+     * written without the lock: all the others would wait for the disk. */
     AcquireSRWLockExclusive(&g_ld_shader_cache_lock);
     vs = shader_blob_cache_find(
         &g.vs_blobs, vs_hlsl, vs_length, vs_hash,
@@ -7675,14 +7686,14 @@ static ID3D12PipelineState* build_pso(
 #if defined(YZ_PERF_PROFILE)
         g_ld_profile.total.vs_blob_misses++;
 #endif
-        AcquireSRWLockExclusive(&g_ld_shader_cache_lock);
         vs = shader_disk_cache_load('V', vs_hlsl, vs_length, vs_hash);
         if (vs) {
+            AcquireSRWLockExclusive(&g_ld_shader_cache_lock);
             shader_blob_cache_insert_accounted(
                 &g.vs_blobs, vs_hlsl, vs_length, vs_hash, vs,
                 'V', vs_hash_seen);
+            ReleaseSRWLockExclusive(&g_ld_shader_cache_lock);
         }
-        ReleaseSRWLockExclusive(&g_ld_shader_cache_lock);
         if (!vs) {
 #if defined(YZ_PERF_PROFILE)
             g_ld_profile.total.vs_compile_calls++;
@@ -7696,9 +7707,8 @@ static ID3D12PipelineState* build_pso(
                 (u64)(ld_profile_qpc() - compile_begin);
 #endif
             if (SUCCEEDED(vs_hr)) {
+                vs_new = 1;
                 AcquireSRWLockExclusive(&g_ld_shader_cache_lock);
-                shader_disk_cache_store(
-                    'V', vs_hlsl, vs_length, vs_hash, vs);
                 shader_blob_cache_insert_accounted(
                     &g.vs_blobs, vs_hlsl, vs_length, vs_hash, vs,
                     'V', vs_hash_seen);
@@ -7745,14 +7755,14 @@ static ID3D12PipelineState* build_pso(
 #if defined(YZ_PERF_PROFILE)
         g_ld_profile.total.ps_blob_misses++;
 #endif
-        AcquireSRWLockExclusive(&g_ld_shader_cache_lock);
         ps = shader_disk_cache_load('P', ps_hlsl, ps_length, ps_hash);
         if (ps) {
+            AcquireSRWLockExclusive(&g_ld_shader_cache_lock);
             shader_blob_cache_insert_accounted(
                 &g.ps_blobs, ps_hlsl, ps_length, ps_hash, ps,
                 'P', ps_hash_seen);
+            ReleaseSRWLockExclusive(&g_ld_shader_cache_lock);
         }
-        ReleaseSRWLockExclusive(&g_ld_shader_cache_lock);
         if (!ps) {
 #if defined(YZ_PERF_PROFILE)
             g_ld_profile.total.ps_compile_calls++;
@@ -7766,9 +7776,8 @@ static ID3D12PipelineState* build_pso(
                 (u64)(ld_profile_qpc() - compile_begin);
 #endif
             if (SUCCEEDED(ps_hr)) {
+                ps_new = 1;
                 AcquireSRWLockExclusive(&g_ld_shader_cache_lock);
-                shader_disk_cache_store(
-                    'P', ps_hlsl, ps_length, ps_hash, ps);
                 shader_blob_cache_insert_accounted(
                     &g.ps_blobs, ps_hlsl, ps_length, ps_hash, ps,
                     'P', ps_hash_seen);
@@ -7784,6 +7793,7 @@ static ID3D12PipelineState* build_pso(
         }
         ld_keep_failed_texts(vs_hlsl, vs_hash, ps_hlsl, ps_hash);
         if (err) err->lpVtbl->Release(err);
+        if (vs_new) shader_disk_cache_store('V', vs_hlsl, vs_length, vs_hash, vs);
         shader_blob_let_go(vs);
         return NULL;
     }
@@ -7833,8 +7843,8 @@ static ID3D12PipelineState* build_pso(
     g_ld_profile.total.create_pso_calls++;
     const LONGLONG create_begin = ld_profile_qpc();
 #endif
-    HRESULT hr = g.dev->lpVtbl->CreateGraphicsPipelineState(
-        g.dev, &pd, &IID_ID3D12PipelineState, (void**)&pso);
+    u64 keepAs = 0;
+    HRESULT hr = ld_finished_create(&pd, g_ld_root_signature_hash, &pso, &keepAs);
 #if defined(YZ_PERF_PROFILE)
     g_ld_profile.total.create_pso_qpc +=
         (u64)(ld_profile_qpc() - create_begin);
@@ -7853,10 +7863,16 @@ static ID3D12PipelineState* build_pso(
             ld_dump_dred("CreateGraphicsPipelineState", hr);
         else
             ld_keep_failed_texts(vs_hlsl, vs_hash, ps_hlsl, ps_hash);
+        pso = NULL;
     }
+    if (pso && there)
+        there(whose, pso);
+    if (vs_new) shader_disk_cache_store('V', vs_hlsl, vs_length, vs_hash, vs);
+    if (ps_new) shader_disk_cache_store('P', ps_hlsl, ps_length, ps_hash, ps);
+    ld_finished_keep(keepAs, pso);
     shader_blob_let_go(vs);
     shader_blob_let_go(ps);
-    return SUCCEEDED(hr) ? pso : NULL;
+    return pso;
 }
 
 #include "rsx_live_draw_dlss.h"
@@ -7963,27 +7979,50 @@ typedef struct ld_pso_job {
     rsx_vertex_layout_plan layout;
     int hasLayout;
     int packedPayload;
+    ld_known_record record;      /* rsx_live_draw_known.h */
+    ld_known_item* known;        /* it is in the list */
+    int ready;                   /* the entry has its pipeline from there already */
 } ld_pso_job;
 
-static ID3D12PipelineState* build_pso(
-    const char* vs_hlsl, const char* ps_hlsl, const render_state_t* rs,
-    const rsx_vertex_layout_plan* masked_layout, int packed_offsets);
-
 static void ld_pso_note_mirror(u32 index, int reflects, const ID3D12PipelineState* pipeline);
-static void ld_pso_job_finish(ld_pso_job* job)
+
+/* The draws get it (NULL: it could not be built). */
+static void ld_pso_job_there(void* whose, ID3D12PipelineState* pipeline)
 {
-    ID3D12PipelineState* pipeline = build_pso(
-        job->vertexSource, job->pixelSource, &job->renderState,
-        job->hasLayout ? &job->layout : NULL, job->packedPayload);
+    const ld_pso_job* job = (const ld_pso_job*)whose;
     InterlockedExchangePointer((PVOID volatile*)&g.psos[job->entryIndex].pso, pipeline);
     ld_pso_note_mirror(job->entryIndex, job->renderState.reflects != 0u, pipeline);
     InterlockedExchange(&g.psos[job->entryIndex].pending, 0);
+}
+
+static void ld_pso_job_finish(ld_pso_job* job)
+{
+    ID3D12PipelineState* pipeline = g.psos[job->entryIndex].pso;
+    if (!job->ready)
+    {
+        pipeline = ld_known_wait(job->known);
+        if (pipeline)
+        {
+            ld_pso_job_there(job, pipeline);
+        }
+        else
+        {
+            pipeline = build_pso(
+                job->vertexSource, job->pixelSource, &job->renderState,
+                job->hasLayout ? &job->layout : NULL, job->packedPayload, ld_pso_job_there, job);
+            if (!pipeline)
+            {
+                ld_pso_job_there(job, NULL);
+            }
+        }
+    }
     InterlockedExchangePointer((PVOID volatile*)&g.psos[job->entryIndex].velocity_pso,
                                ld_dlss_build_velocity_pso(job->vertexSource, &job->renderState,
                                                           job->hasLayout ? &job->layout : NULL, job->packedPayload));
     InterlockedExchangePointer((PVOID volatile*)&g.psos[job->entryIndex].capture_pso,
                                ld_rt_build_capture_pso(job->vertexSource, job->pixelSource, &job->renderState,
                                                        job->hasLayout ? &job->layout : NULL, job->packedPayload));
+    ld_known_note(job->known, &job->record, pipeline);
     InterlockedDecrement(&g_ld_pso_jobs_pending);
     InterlockedIncrement(&g_ld_pso_jobs_done);
     free(job->vertexSource);
@@ -7998,7 +8037,8 @@ static VOID CALLBACK ld_pso_job_run(PTP_CALLBACK_INSTANCE instance, PVOID contex
 }
 
 /* Queue entry `entryIndex` for a background build. Returns 1 when queued
- * (the entry is marked pending), 0 when the caller must build it now. */
+ * (the entry is marked pending, unless its pipeline is known from an earlier
+ * session and there already), 0 when the caller must build it now. */
 static int ld_pso_job_submit(u32 entryIndex, const char* vertexSource, const char* pixelSource,
                              const render_state_t* renderState,
                              const rsx_vertex_layout_plan* layout, int packedPayload)
@@ -8033,7 +8073,15 @@ static int ld_pso_job_submit(u32 entryIndex, const char* vertexSource, const cha
         job->layout = *layout;
     }
     job->packedPayload = packedPayload;
-    InterlockedExchange(&g.psos[entryIndex].pending, 1);
+    ID3D12PipelineState* pipeline = NULL;
+    ld_known_describe(&job->record, vertexSource, pixelSource, renderState, layout, packedPayload);
+    job->known = ld_known_ask(&job->record, &pipeline);
+    job->ready = pipeline != NULL;
+    if (job->ready)
+    {
+        InterlockedExchangePointer((PVOID volatile*)&g.psos[entryIndex].pso, pipeline);
+    }
+    InterlockedExchange(&g.psos[entryIndex].pending, job->ready ? 0 : 1);
     InterlockedIncrement(&g_ld_pso_jobs_pending);
     if (!TrySubmitThreadpoolCallback(ld_pso_job_run, job, NULL))
     {
@@ -8045,7 +8093,8 @@ static int ld_pso_job_submit(u32 entryIndex, const char* vertexSource, const cha
 /* Waits for the PSO of entry `entryIndex` to be built, but for no more than
  * LD_PSO_PATIENCE_NS in all of one frame. Returns whether it is. With its
  * shaders in the disk cache that takes 0.1 ms, seldom 1 ms (105 of them in two
- * minutes of fights in the Faery Realm, 2026-12-20), while a frame that lacks a
+ * minutes of fights in the Faery Realm, 2026-12-20), where the driver has seen
+ * it before; 70 to 230 ms where it has not (rsx_live_draw_known.h). A frame that lacks a
  * draw is not shown at all (holdFrame in rsx_live_draw_present): each used to
  * be a stutter. A shader that has to be compiled first takes far longer. */
 #define LD_PSO_PATIENCE_NS 4000000ull
@@ -9453,7 +9502,7 @@ static ID3D12PipelineState* get_pso(
             }
         } else {
             pso = build_pso(
-                vs_hlsl, ps_hlsl, &rs, masked_layout, packed_payload);
+                vs_hlsl, ps_hlsl, &rs, masked_layout, packed_payload, NULL, NULL);
             g.psos[entryIndex].pso = pso;
             ld_pso_note_mirror(entryIndex, rs.reflects != 0u, pso);
             g.psos[entryIndex].velocity_pso =
@@ -17838,6 +17887,8 @@ static int make_root_signature(void)
     if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) {
         if (err) err->lpVtbl->Release(err); return -1;
     }
+    g_ld_root_signature_hash = fnv1a(sig->lpVtbl->GetBufferPointer(sig), (u32)sig->lpVtbl->GetBufferSize(sig),
+                                     1469598103934665603ull);
     HRESULT hr = g.dev->lpVtbl->CreateRootSignature(g.dev, 0, sig->lpVtbl->GetBufferPointer(sig),
                                                     sig->lpVtbl->GetBufferSize(sig),
                                                     &IID_ID3D12RootSignature, (void**)&g.rootsig_x);
@@ -18258,6 +18309,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
     }
 
     rsx_fp_deliver_more_coordinates(1);
+    (void)shader_disk_cache_prepare();   /* now, while no other thread asks for it */
     ld_rt_start();
     if (make_root_signature() != 0 ||
         make_depth_snapshot_pipeline() != 0)
@@ -18277,6 +18329,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
     ld_rings_reset();
     ld_dlss_start();
     ld_ao_radius();                      /* begins building its shaders when it is on */
+    ld_known_start();
 
     static const u8 white[4] = {255, 255, 255, 255};
     g.white_tex = create_texture_rgba(white, 1, 1);
@@ -21001,6 +21054,7 @@ void rsx_live_draw_shutdown(void)
                 (unsigned long long)g_ld_shader_disk_rejects);
     }
     ld_pso_jobs_wait();
+    ld_known_stop();
     ld_fg_stop();
     ld_ao_stop();
     ld_rt_stop();

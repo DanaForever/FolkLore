@@ -2930,6 +2930,37 @@ What 0006 fixes in ps3recomp to make that run:
     thread of the pool), none of two now. With 3,000 more finds and releases
     per job: wrong counts and no end of the loading in two of two before (one
     with a crash report), and all counts right in two of two now.
+160. No more freezes for materials that were seen in an earlier session;
+    patches/0131, the new rsx_live_draw_known.h. The cure is the Tekken 6
+    port's (its patches 137-145), changed for this game. A picture that lacks a
+    draw because its pipeline is still being built is held back, so a first use
+    stood still. Measured at 1280x720 with ray traced light, DLSS Quality and
+    all shaders in the disk cache: a pipeline NVIDIA's driver has not seen takes
+    it 70 to 230 ms; one it has, 0.1 ms, seldom 3 (its own cache holds across
+    sessions and across another folklore.exe in the same folder, not in another
+    folder). Even then 135 to 170 draws of a place that appears waited longer
+    than the 4 ms a frame may (LD_PSO_PATIENCE_NS): 78 to 143 ms without a new
+    picture. In the player's logs 33 of 215 hitches had waited for pipelines
+    whose shaders were known.
+    Now, beside the shader cache:
+    - what the driver made of a pipeline (GetCachedBlob; S_<hash>.pso, 38 KB
+      each) goes back to it the next time as CachedPSO. The hash covers the
+      whole description: the game's own, the movement's and the capture
+      pipelines. Above 768 MB at the start the ones used last, 512 MB, are kept;
+    - pipelines.known lists the game's own ones (names of the texts, render
+      state, vertex layout, root signature). Four threads of low priority build
+      them at the start: 182 in under 0.1 s. At most 6000; those made with ray
+      tracing are left alone without it, and the other way round;
+    - the shader cache's files are read and written without
+      g_ld_shader_cache_lock, and written after the draws have their pipeline.
+    A second visit: all of the 84 pipelines there when asked for, no draw
+    waited (6 sessions of 7; in the other one new material, 159 ms). A first
+    visit is as slow as before, and so is the rest of a place's loading
+    (textures). With 20 of the kept files changed, 20 cut short and 20 swapped
+    (header and check made right): refused or passed over, made anew, no wait
+    and no wrong picture. The Tekken port's showing of pictures that still lack
+    something was left out on purpose. LD_KNOWN=0 and LD_FINISHED=0 turn the two
+    parts off.
 
 `run.ps1 -Libsre` runs on Sony's libsre instead, for comparison (entry 62). Locally (stand-in
 data), HLE crashes in `sgx-audio-thr` within 25 s; the real libsre runs on to

@@ -1261,8 +1261,8 @@ static ID3D12PipelineState* ld_rt_build_capture_pso(const char* vertexSource, co
         description.RTVFormats[2] = DXGI_FORMAT_R11G11B10_FLOAT;
         description.DSVFormat = DXGI_FORMAT_UNKNOWN;
         description.SampleDesc.Count = 1;
-        const HRESULT result = g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev, &description, &IID_ID3D12PipelineState,
-                                                                          (void**)&pipeline);
+        u64 keepAs = 0;
+        const HRESULT result = ld_finished_create(&description, g_ld_root_signature_hash, &pipeline, &keepAs);
         if (FAILED(result))
         {
             static u32 logged = 0;
@@ -1272,6 +1272,7 @@ static ID3D12PipelineState* ld_rt_build_capture_pso(const char* vertexSource, co
             }
             pipeline = NULL;
         }
+        ld_finished_keep(keepAs, pipeline);
     }
     ld_dlss_release(vertexShader);
     ld_dlss_release(pixelShader);

@@ -385,15 +385,13 @@ static char* ld_dlss_velocity_source(const char* vertexSource)
     return text;
 }
 
-/* A shader through the same memory and disk caches as the game's. Also runs
+/* A shader through the same disk cache as the game's. Also runs
  * on the background compile workers. */
 static ID3DBlob* ld_dlss_compile(const char* source, const char* entryPoint, const char* profile, u32 stage)
 {
     const u32 length = (u32)strlen(source);
     const u64 hash = fnv1a(source, length, 1469598103934665603ull);
-    AcquireSRWLockExclusive(&g_ld_shader_cache_lock);
     ID3DBlob* shader = shader_disk_cache_load(stage, source, length, hash);
-    ReleaseSRWLockExclusive(&g_ld_shader_cache_lock);
     if (shader)
     {
         return shader;
@@ -416,9 +414,7 @@ static ID3DBlob* ld_dlss_compile(const char* source, const char* entryPoint, con
     }
     if (shader)
     {
-        AcquireSRWLockExclusive(&g_ld_shader_cache_lock);
         shader_disk_cache_store(stage, source, length, hash, shader);
-        ReleaseSRWLockExclusive(&g_ld_shader_cache_lock);
     }
     return shader;
 }
@@ -477,8 +473,8 @@ static ID3D12PipelineState* ld_dlss_build_velocity_pso(const char* vertexSource,
     description.DSVFormat = DXGI_FORMAT_UNKNOWN;
     description.SampleDesc.Count = 1;
     ID3D12PipelineState* pipeline = NULL;
-    const HRESULT result = g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev, &description, &IID_ID3D12PipelineState,
-                                                                      (void**)&pipeline);
+    u64 keepAs = 0;
+    const HRESULT result = ld_finished_create(&description, LD_FINISHED_VELOCITY, &pipeline, &keepAs);
     vertexShader->lpVtbl->Release(vertexShader);
     if (FAILED(result))
     {
@@ -489,6 +485,7 @@ static ID3D12PipelineState* ld_dlss_build_velocity_pso(const char* vertexSource,
         }
         return NULL;
     }
+    ld_finished_keep(keepAs, pipeline);
     return pipeline;
 }
 

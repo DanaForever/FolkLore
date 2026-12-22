@@ -104,6 +104,9 @@ be turned back to the original.
 
 - **Frame rate**: 60 fps or unlimited (up to your display's refresh rate),
   with physics stepped to match so cloth and hair stay stable.
+- **Places you know appear without a freeze**: what the graphics driver makes
+  of the game's materials is kept beside the shader cache and made ready again
+  at the start. The first visit to a place still builds its materials.
 - **NVIDIA DLSS** (RTX cards, in builds made with NVIDIA's SDK): DLAA or
   super resolution for a steadier, finer picture, and **frame generation**
   (RTX 40 and 50), which shows 60 fps as 120.
